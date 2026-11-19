@@ -25,11 +25,23 @@ Zero third-party Python dependencies — uses Python standard library + system `
 
 ## Usage
 
-### Transcribe an audio file locally on GPU
+### Transcribe an audio or video (`.mp4`) file locally on GPU
 The first run automatically downloads `ggml-large-v3-turbo.bin` into `~/.cache/whisper-cpp/`.
+Video containers (`.mp4`, `.mkv`, `.mov`, `.webm`, etc.) automatically skip video decoding (`-vn`) and extract the audio track via `ffmpeg`.
 
 ```bash
+# Audio file
 python3 transcribe.py /path/to/meeting.m4a -l pt
+
+# Video file (.mp4) — extracts audio automatically
+python3 transcribe.py /path/to/meeting.mp4 -l pt --summarize
+
+# Multi-track video (e.g. OBS recording with mic on track 0 + desktop audio on track 1)
+python3 transcribe.py /path/to/recording.mp4 -l pt --mix-tracks --summarize
+python3 transcribe.py /path/to/recording.mp4 -l pt --audio-track 1
+
+# Keep the extracted 16 kHz mono WAV alongside the transcript
+python3 transcribe.py /path/to/meeting.mp4 -l pt --keep-audio
 ```
 
 ### Transcribe + generate structured meeting notes with OpenCode Go

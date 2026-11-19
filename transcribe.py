@@ -24,6 +24,7 @@ HF_MODEL_BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "whisper-cpp"
 DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/zen/go/v1"
 DEFAULT_OPENCODE_MODEL = "kimi-k2.5"
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts"}
 
 AVAILABLE_WHISPER_MODELS = {
     "tiny": "ggml-tiny.bin",
@@ -131,8 +132,68 @@ def download_whisper_model(model_name: str, cache_dir: Path) -> Path:
     return dest
 
 
-def convert_to_wav(input_path: Path, wav_path: Path) -> None:
-    """Convert any audio/video file to 16 kHz, mono, 16-bit PCM WAV for whisper-cli."""
+def probe_audio_streams(input_path: Path) -> list[dict]:
+    """Inspect audio streams in an input audio/video file via ffprobe."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return []
+
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index,codec_name,channels,sample_rate:stream_tags=language,title",
+        "-of",
+        "json",
+        str(input_path),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return []
+    try:
+        data = json.loads(result.stdout)
+        return data.get("streams", [])
+    except json.JSONDecodeError:
+        return []
+
+
+def extract_audio_to_wav(
+    input_path: Path,
+    wav_path: Path,
+    audio_track: int = 0,
+    mix_tracks: bool = False,
+) -> None:
+    """Extract/convert audio from any video (e.g. .mp4) or audio file to 16 kHz mono WAV."""
+    is_video = input_path.suffix.lower() in VIDEO_EXTENSIONS
+    streams = probe_audio_streams(input_path)
+
+    if shutil.which("ffprobe") and not streams:
+        raise RuntimeError(
+            f"No audio stream found in '{input_path.name}'. "
+            "Cannot transcribe a file with no audio track."
+        )
+
+    if len(streams) > 1:
+        print(f"Detected {len(streams)} audio tracks in '{input_path.name}':")
+        for idx, stream in enumerate(streams):
+            tags = stream.get("tags") or {}
+            codec = stream.get("codec_name", "?")
+            ch = stream.get("channels", "?")
+            title = tags.get("title") or tags.get("language") or ""
+            label = f" ({title})" if title else ""
+            print(f"  track {idx}: {codec}, {ch}ch{label}")
+        if not mix_tracks:
+            print(f"Using audio track {audio_track} (use --audio-track N or --mix-tracks to change).")
+
+    if streams and not mix_tracks and not (0 <= audio_track < len(streams)):
+        raise RuntimeError(
+            f"Invalid --audio-track {audio_track}: '{input_path.name}' only has "
+            f"{len(streams)} audio track(s) (0..{len(streams) - 1})."
+        )
+
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -141,15 +202,36 @@ def convert_to_wav(input_path: Path, wav_path: Path) -> None:
         "-y",
         "-i",
         str(input_path),
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-        str(wav_path),
+        "-vn",  # ignore video stream completely for fast .mp4/.mkv extraction
     ]
-    print("Converting input audio to 16 kHz mono WAV via ffmpeg...")
+
+    if mix_tracks and len(streams) > 1:
+        inputs = "".join(f"[0:a:{i}]" for i in range(len(streams)))
+        filter_expr = (
+            f"{inputs}amix=inputs={len(streams)}:duration=longest:dropout_transition=0[aout]"
+        )
+        cmd.extend(["-filter_complex", filter_expr, "-map", "[aout]"])
+        action = f"Extracting & mixing {len(streams)} audio tracks from '{input_path.name}'"
+    else:
+        cmd.extend(["-map", f"0:a:{audio_track}"])
+        if is_video:
+            action = f"Extracting audio track {audio_track} from video '{input_path.name}'"
+        else:
+            action = f"Converting audio '{input_path.name}' to 16 kHz mono WAV"
+
+    cmd.extend(
+        [
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ]
+    )
+
+    print(f"{action} via ffmpeg...")
     subprocess.run(cmd, check=True)
 
 
@@ -163,8 +245,11 @@ def run_whisper_cpp(
     srt: bool,
     timestamps: bool,
     cache_dir: Path,
-) -> Path:
-    """Run whisper-cli on audio_path and return the generated .txt path."""
+    audio_track: int = 0,
+    mix_tracks: bool = False,
+    keep_audio: bool = False,
+) -> tuple[Path, Path | None]:
+    """Run whisper-cli on audio_path (audio or .mp4 video) and return (txt_path, kept_wav_path)."""
     whisper_bin = shutil.which("whisper-cli")
     if not whisper_bin:
         raise RuntimeError(
@@ -182,9 +267,20 @@ def run_whisper_cpp(
     model_path = download_whisper_model(model_name, cache_dir)
     output_prefix.parent.mkdir(parents=True, exist_ok=True)
 
+    kept_wav_path: Path | None = None
     with tempfile.TemporaryDirectory(prefix="whispercpp_") as tmp_dir:
-        wav_path = Path(tmp_dir) / "audio_16k.wav"
-        convert_to_wav(audio_path, wav_path)
+        if keep_audio:
+            wav_path = output_prefix.with_suffix(".wav")
+            kept_wav_path = wav_path
+        else:
+            wav_path = Path(tmp_dir) / "audio_16k.wav"
+
+        extract_audio_to_wav(
+            input_path=audio_path,
+            wav_path=wav_path,
+            audio_track=audio_track,
+            mix_tracks=mix_tracks,
+        )
 
         cmd = [
             whisper_bin,
@@ -244,7 +340,7 @@ def run_whisper_cpp(
             if ts_file is not None:
                 ts_file.close()
 
-    return output_prefix.with_suffix(".txt")
+    return output_prefix.with_suffix(".txt"), kept_wav_path
 
 
 def opencode_request(
@@ -340,11 +436,11 @@ def parse_args() -> argparse.Namespace:
         description="Local GPU audio transcription (whisper.cpp) + OpenCode Go summarization."
     )
     parser.add_argument(
-        "audio",
+        "media",
         type=Path,
         nargs="?",
         default=None,
-        help="Input audio or video file (mp3, m4a, wav, ogg, opus, mp4, etc.).",
+        help="Input audio or video file (mp4, mkv, mov, mp3, m4a, wav, ogg, opus, etc.).",
     )
     parser.add_argument(
         "-o",
@@ -396,6 +492,25 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_CACHE_DIR,
         help=f"Directory for downloaded GGML models. Default: {DEFAULT_CACHE_DIR}",
+    )
+
+    # Video / audio extraction options (.mp4, .mkv, .mov, etc.)
+    media_group = parser.add_argument_group("Video / audio extraction (.mp4, .mkv, etc.)")
+    media_group.add_argument(
+        "--audio-track",
+        type=int,
+        default=0,
+        help="0-based audio track index to extract from multi-track videos (e.g. OBS .mp4). Default: 0.",
+    )
+    media_group.add_argument(
+        "--mix-tracks",
+        action="store_true",
+        help="Mix all audio tracks together (useful for OBS recordings with separate mic + desktop tracks).",
+    )
+    media_group.add_argument(
+        "--keep-audio",
+        action="store_true",
+        help="Keep the extracted 16 kHz mono WAV file at <output>.wav instead of deleting it after transcription.",
     )
 
     # OpenCode Go post-processing options
@@ -488,16 +603,16 @@ def main() -> int:
             )
             should_summarize = True
         else:
-            if args.audio is None:
+            if args.media is None:
                 print(
-                    "Error: provide an input audio file, --from-transcript, or --list-llm-models.",
+                    "Error: provide an input audio/video file, --from-transcript, or --list-llm-models.",
                     file=sys.stderr,
                 )
                 return 2
 
-            audio_path = args.audio.expanduser().resolve()
+            audio_path = args.media.expanduser().resolve()
             if not audio_path.is_file():
-                print(f"Error: audio file not found: {audio_path}", file=sys.stderr)
+                print(f"Error: input file not found: {audio_path}", file=sys.stderr)
                 return 1
 
             if args.output:
@@ -514,7 +629,7 @@ def main() -> int:
             language = args.language or os.environ.get("WHISPER_LANGUAGE", "auto")
             threads = args.threads or int(os.environ.get("WHISPER_THREADS", "6"))
 
-            transcript_path = run_whisper_cpp(
+            transcript_path, kept_wav_path = run_whisper_cpp(
                 audio_path=audio_path,
                 output_prefix=output_prefix,
                 model_name=whisper_model,
@@ -524,8 +639,13 @@ def main() -> int:
                 srt=args.srt,
                 timestamps=args.timestamps,
                 cache_dir=args.cache_dir.expanduser().resolve(),
+                audio_track=args.audio_track,
+                mix_tracks=args.mix_tracks,
+                keep_audio=args.keep_audio,
             )
             print(f"\nTranscript saved to: {transcript_path}")
+            if kept_wav_path is not None:
+                print(f"Extracted audio    : {kept_wav_path}")
             if args.srt:
                 print(f"Subtitles saved to : {output_prefix}.srt")
             if args.timestamps:
