@@ -1,0 +1,40 @@
+# Sensitive environment files
+.env
+.env.*
+!.env.example
+.ev
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Local models and caches
+models/
+*.bin
+*.gguf
+
+# Audio/video files & generated transcripts/summaries
+outputs/
+*.mp3
+*.wav
+*.m4a
+*.ogg
+*.opus
+*.flac
+*.aac
+*.mp4
+*.mkv
+*.webm
+*.srt
+*.vtt
+*.timestamps.txt
+*.summary.md
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

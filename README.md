@@ -1,0 +1,62 @@
+# audio-transcriber
+
+Local GPU audio transcription powered by [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (Vulkan / ROCm / CUDA) with optional post-processing & meeting summarization via the **OpenCode Go** API.
+
+Zero third-party Python dependencies — uses Python standard library + system `whisper-cli` and `ffmpeg`.
+
+## Setup (Arch / CachyOS with AMD GPU)
+
+1. Install `whisper.cpp` with Vulkan GPU support (no ROCm required):
+   ```bash
+   sudo pacman -S whisper-cpp ggml-vulkan ffmpeg
+   ```
+
+2. Configure your `.env` file (ignored by git):
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `.env` and add your `OPENCODE_GO_API_KEY`.
+
+3. Check the exact model IDs available on your OpenCode Go plan:
+   ```bash
+   python3 transcribe.py --list-llm-models
+   ```
+   Update `OPENCODE_GO_MODEL` in `.env` if needed.
+
+## Usage
+
+### Transcribe an audio file locally on GPU
+The first run automatically downloads `ggml-large-v3-turbo.bin` into `~/.cache/whisper-cpp/`.
+
+```bash
+python3 transcribe.py /path/to/meeting.m4a -l pt
+```
+
+### Transcribe + generate structured meeting notes with OpenCode Go
+```bash
+python3 transcribe.py /path/to/meeting.m4a -l pt --summarize
+```
+Outputs:
+- `meeting.txt` (raw transcript)
+- `meeting.summary.md` (structured meeting notes in Markdown)
+
+### Summarize or clean up an existing transcript
+```bash
+# Structured meeting notes (default)
+python3 transcribe.py --from-transcript meeting.txt
+
+# Clean up punctuation & typos without summarizing away details
+python3 transcribe.py --from-transcript meeting.txt --summary-style clean
+
+# Concise bullet points
+python3 transcribe.py --from-transcript meeting.txt --summary-style bullets
+```
+
+### Additional options
+```bash
+# Custom output path + keep timestamped log + generate .srt subtitles
+python3 transcribe.py /path/to/meeting.mp3 -l pt -o outputs/reuniao --timestamps --srt --summarize
+
+# Force CPU-only mode
+python3 transcribe.py /path/to/meeting.mp3 -l pt --no-gpu
+```
