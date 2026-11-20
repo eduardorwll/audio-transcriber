@@ -170,3 +170,9 @@ python3 transcribe.py --from-transcript outputs/reuniao_atlas.txt \
 - **Check if GPU is being used:** Watch the first lines printed by `whisper-cli` — you should see Vulkan / your AMD RX 7600 listed as the backend device. If it falls back to CPU, verify `ggml-vulkan` and `vulkan-radeon` are installed.
 - **"No audio stream found":** The input `.mp4` has no audio track (video-only).
 - **OpenCode Go returns 404 / invalid model:** Run `python3 transcribe.py --list-llm-models` and update `OPENCODE_GO_MODEL` in `.env` to one of the returned IDs.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
