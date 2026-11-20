@@ -28,11 +28,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import transcribe
+from transcriber import (
+    CancelledError,
+    DEFAULT_CACHE_DIR,
+    PipelineHooks,
+    PipelineOptions,
+    output_path_for,
+    run_transcription_pipeline,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 OUTPUTS_DIR = APP_DIR / "outputs"
-PROGRESS_RE = re.compile(r"progress\s*=\s*(\d+)%")
 
 
 def sanitize_stem(filename: str) -> str:
@@ -102,193 +109,71 @@ JOBS_LOCK = threading.Lock()
 
 
 def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict) -> None:
-    """Execute extraction -> whisper-cli -> optional OpenCode Go summary in background."""
+    """Execute transcription pipeline -> optional OpenCode Go summary in background."""
     try:
-        whisper_bin = shutil.which("whisper-cli")
-        if not whisper_bin:
-            raise RuntimeError(
-                "'whisper-cli' not found in PATH. Install on Arch/CachyOS with: "
-                "sudo pacman -S whisper-cpp ggml-vulkan"
-            )
-        if not shutil.which("ffmpeg"):
-            raise RuntimeError("'ffmpeg' not found in PATH. Install with: sudo pacman -S ffmpeg")
-
         output_prefix = job.output_dir / sanitize_stem(job.filename)
-        job.output_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Ensure Whisper GGML model is cached
-        with job.lock:
-            if job.cancelled:
-                return
-            job.status = "downloading_model"
-            job.phase_label = f"Checking model ({opts['model']})..."
-        job.append_log(f"Resolving whisper.cpp model: {opts['model']}")
-        model_path = transcribe.download_whisper_model(
-            opts["model"], transcribe.DEFAULT_CACHE_DIR
-        )
-        job.append_log(f"Using model: {model_path}")
-
-        # 2. Extract audio from audio or video (.mp4/.mkv/etc.) into 16 kHz mono WAV
-        with job.lock:
-            if job.cancelled:
-                return
-            job.status = "extracting"
-            job.phase_label = "Extracting audio via ffmpeg..."
-
-        keep_audio = bool(opts.get("keep_audio"))
-        wav_path = (
-            output_prefix.with_name(f"{output_prefix.name}.wav")
-            if keep_audio
-            else upload_tmp_dir / "audio_16k.wav"
-        )
-
-        streams = transcribe.probe_audio_streams(upload_path)
-        if shutil.which("ffprobe") and not streams:
-            raise RuntimeError(
-                f"No audio stream found in '{job.filename}'. "
-                "Cannot transcribe a video with no audio track."
-            )
-        if len(streams) > 1:
-            job.append_log(f"Detected {len(streams)} audio tracks in '{job.filename}'.")
-
-        audio_track = int(opts.get("audio_track", 0))
-        mix_tracks = bool(opts.get("mix_tracks"))
-        if streams and not mix_tracks and not (0 <= audio_track < len(streams)):
-            raise RuntimeError(
-                f"Invalid audio track {audio_track}: file has {len(streams)} audio track(s) "
-                f"(0..{len(streams) - 1})."
-            )
-
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(upload_path),
-            "-vn",
-        ]
-        if mix_tracks and len(streams) > 1:
-            inputs = "".join(f"[0:a:{i}]" for i in range(len(streams)))
-            filter_expr = (
-                f"{inputs}amix=inputs={len(streams)}:duration=longest:dropout_transition=0[aout]"
-            )
-            ffmpeg_cmd.extend(["-filter_complex", filter_expr, "-map", "[aout]"])
-            job.append_log(f"Extracting & mixing {len(streams)} audio tracks via ffmpeg...")
-        else:
-            ffmpeg_cmd.extend(["-map", f"0:a:{audio_track}"])
-            job.append_log(f"Extracting audio track {audio_track} to 16 kHz mono WAV via ffmpeg...")
-
-        ffmpeg_cmd.extend(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_path)])
-
-        ff_proc = subprocess.Popen(
-            ffmpeg_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        with job.lock:
-            job.active_proc = ff_proc
-        assert ff_proc.stdout is not None
-        for line in ff_proc.stdout:
-            job.append_log(line)
-        ff_rc = ff_proc.wait()
-        with job.lock:
-            job.active_proc = None
-            if job.cancelled:
-                return
-        if ff_rc != 0:
-            raise RuntimeError(f"ffmpeg failed with exit code {ff_rc}")
-
-        if keep_audio:
+        def on_phase(status: str, label: str) -> None:
             with job.lock:
-                job.files["audio"] = wav_path
+                job.status = status
+                job.phase_label = label
+                if status == "transcribing":
+                    job.progress = 0
 
-        # 3. Transcribe with whisper-cli (GPU enabled by default)
-        with job.lock:
-            job.status = "transcribing"
-            job.phase_label = "Transcribing with whisper.cpp..."
-            job.progress = 0
+        def on_progress(pct: int) -> None:
+            with job.lock:
+                job.progress = pct
+                job.phase_label = f"Transcribing with whisper.cpp ({pct}%)..."
 
-        cmd = [
-            whisper_bin,
-            "-m",
-            str(model_path),
-            "-f",
-            str(wav_path),
-            "-l",
-            opts["language"],
-            "-t",
-            str(opts["threads"]),
-            "-of",
-            str(output_prefix),
-            "-otxt",
-            "-pp",
-        ]
-        if opts.get("srt"):
-            cmd.append("-osrt")
-        if opts.get("no_gpu"):
-            cmd.append("-ng")
-
-        job.append_log(f"Running whisper-cli ({'CPU' if opts.get('no_gpu') else 'GPU'})...")
-        ts_path = output_prefix.with_name(f"{output_prefix.name}.timestamps.txt")
-        ts_file = ts_path.open("w", encoding="utf-8") if opts.get("timestamps") else None
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+        def register_proc(proc: subprocess.Popen[str] | None) -> None:
             with job.lock:
                 job.active_proc = proc
 
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                m = PROGRESS_RE.search(line)
-                if m:
-                    pct = max(0, min(100, int(m.group(1))))
-                    with job.lock:
-                        job.progress = pct
-                        job.phase_label = f"Transcribing with whisper.cpp ({pct}%)..."
-                job.append_log(line)
-                if ts_file is not None and line.lstrip().startswith("["):
-                    ts_file.write(line)
-                    ts_file.flush()
-
-            rc = proc.wait()
-        finally:
-            if ts_file is not None:
-                ts_file.close()
+        def is_cancelled() -> bool:
             with job.lock:
-                job.active_proc = None
+                return job.cancelled
 
-        with job.lock:
-            if job.cancelled:
-                return
-        if rc != 0:
-            raise RuntimeError(f"whisper-cli exited with code {rc}")
+        options = PipelineOptions(
+            model=opts["model"],
+            language=opts["language"],
+            threads=int(opts["threads"]),
+            audio_track=int(opts.get("audio_track", 0)),
+            mix_tracks=bool(opts.get("mix_tracks")),
+            keep_audio=bool(opts.get("keep_audio")),
+            srt=bool(opts.get("srt")),
+            timestamps=bool(opts.get("timestamps")),
+            no_gpu=bool(opts.get("no_gpu")),
+            cache_dir=DEFAULT_CACHE_DIR,
+        )
+        hooks = PipelineHooks(
+            on_phase=on_phase,
+            on_progress=on_progress,
+            on_log=job.append_log,
+            on_transcript_line=job.append_log,
+            register_proc=register_proc,
+            is_cancelled=is_cancelled,
+        )
 
-        txt_path = output_prefix.with_name(f"{output_prefix.name}.txt")
-        srt_path = output_prefix.with_name(f"{output_prefix.name}.srt")
-        transcript_text = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
+        result = run_transcription_pipeline(
+            media_path=upload_path,
+            output_prefix=output_prefix,
+            options=options,
+            hooks=hooks,
+            display_name=job.filename,
+        )
+
         with job.lock:
             job.progress = 100
-            job.transcript_text = transcript_text
-            if txt_path.is_file():
-                job.files["transcript"] = txt_path
-            if opts.get("srt") and srt_path.is_file():
-                job.files["srt"] = srt_path
-            if opts.get("timestamps") and ts_path.is_file():
-                job.files["timestamps"] = ts_path
+            job.transcript_text = result.transcript_text
+            job.files["transcript"] = result.transcript_path
+            if result.kept_audio_path is not None:
+                job.files["audio"] = result.kept_audio_path
+            if result.srt_path is not None:
+                job.files["srt"] = result.srt_path
+            if result.timestamps_path is not None:
+                job.files["timestamps"] = result.timestamps_path
 
-        # 4. Optional OpenCode Go summarization
+        # Optional OpenCode Go summarization
         if opts.get("summarize"):
             with job.lock:
                 if job.cancelled:
@@ -316,9 +201,9 @@ def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict
             )
 
             job.append_log(f"Sending transcript to OpenCode Go model '{llm_model}'...")
-            summary_path = output_prefix.with_name(f"{output_prefix.name}.summary.md")
+            summary_path = output_path_for(output_prefix, ".summary.md")
             transcribe.summarize_with_opencode(
-                transcript_path=txt_path,
+                transcript_path=result.transcript_path,
                 summary_path=summary_path,
                 base_url=base_url,
                 api_key=api_key,
@@ -336,6 +221,8 @@ def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict
             job.phase_label = "Completed"
             job.finished_at = time.time()
 
+    except CancelledError:
+        return
     except Exception as exc:
         with job.lock:
             if not job.cancelled:
