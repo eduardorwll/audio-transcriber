@@ -40,6 +40,15 @@ DOWNLOAD_CONTENT_TYPES = {
     ".wav": "audio/wav",
 }
 
+STATIC_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
 
 class TranscriberServer(ThreadingHTTPServer):
     """HTTP server holding a scoped JobStore instance (no module-level mutable globals)."""
@@ -77,20 +86,29 @@ class TranscriberHandler(BaseHTTPRequestHandler):
         with target.open("rb") as fh:
             shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
 
+    def _serve_static(self, rel_path: str) -> None:
+        static_root = STATIC_DIR.resolve()
+        candidate = (static_root / rel_path.lstrip("/")).resolve()
+        if not candidate.is_relative_to(static_root) or not candidate.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND, "Static asset not found")
+            return
+        ctype = STATIC_CONTENT_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+        content = candidate.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
     def do_GET(self) -> None:  # noqa: N802
         path = urllib.parse.urlparse(self.path).path
 
         if path in {"/", "/index.html"}:
-            index_file = STATIC_DIR / "index.html"
-            if not index_file.is_file():
-                self.send_error(HTTPStatus.NOT_FOUND, "static/index.html not found")
-                return
-            content = index_file.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
+            self._serve_static("index.html")
+            return
+
+        if path.startswith("/static/"):
+            self._serve_static(urllib.parse.unquote(path[len("/static/"):]))
             return
 
         if path == "/api/config":
