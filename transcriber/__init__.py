@@ -1,4 +1,4 @@
-"""Deep transcription, configuration, and LLM package shared by CLI and Web UI adapters."""
+"""Deep transcription, configuration, LLM, and job modules shared by CLI and Web UI."""
 
 from transcriber.config import (
     DEFAULT_LLM_BASE_URL,
@@ -10,6 +10,7 @@ from transcriber.config import (
     load_config,
     load_dotenv,
 )
+from transcriber.jobs import JobRequest, JobStore, sanitize_stem
 from transcriber.llm import (
     SUMMARY_PROMPTS,
     USER_AGENT,
@@ -46,6 +47,8 @@ __all__ = [
     "DEFAULT_WHISPER_THREADS",
     "HF_MODEL_BASE",
     "HttpTransport",
+    "JobRequest",
+    "JobStore",
     "LLMClient",
     "PROGRESS_RE",
     "PipelineHooks",
@@ -62,4 +65,5 @@ __all__ = [
     "probe_audio_streams",
     "resolve_system_prompt",
     "run_transcription_pipeline",
+    "sanitize_stem",
 ]

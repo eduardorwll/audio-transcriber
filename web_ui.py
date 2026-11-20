@@ -1,235 +1,59 @@
 #!/usr/bin/env python3
-"""Local drag-and-drop Web UI for audio-transcriber (whisper.cpp GPU + OpenCode Go).
+"""Thin local HTTP adapter for the drag-and-drop Web UI.
 
-Zero third-party Python dependencies (Python stdlib ThreadingHTTPServer).
-Streams large audio/video uploads (e.g., multi-GB .mp4 files) directly to disk in 1 MiB chunks
-and cleans up temporary uploaded media automatically after each job finishes.
+Streams large audio/video uploads directly to disk in 1 MiB chunks and delegates
+all job concurrency, cancellation, and pipeline execution to transcriber.JobStore.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
-import subprocess
 import tempfile
 import threading
-import time
 import urllib.parse
-import uuid
 import webbrowser
-from dataclasses import dataclass, field
-from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from transcriber import (
     AVAILABLE_WHISPER_MODELS,
-    CancelledError,
     DEFAULT_CACHE_DIR,
+    JobRequest,
+    JobStore,
     LLMClient,
-    PipelineHooks,
     PipelineOptions,
     SUMMARY_PROMPTS,
     load_config,
-    output_path_for,
-    resolve_system_prompt,
-    run_transcription_pipeline,
 )
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 OUTPUTS_DIR = APP_DIR / "outputs"
 
-
-def sanitize_stem(filename: str) -> str:
-    stem = Path(filename).stem or "recording"
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", stem).strip("._-")
-    return cleaned[:80] or "recording"
-
-
-@dataclass
-class Job:
-    id: str
-    filename: str
-    created_at: float
-    output_dir: Path
-    status: str = "queued"  # queued, extracting, downloading_model, transcribing, summarizing, done, error, cancelled
-    phase_label: str = "Queued"
-    progress: int = 0
-    logs: list[str] = field(default_factory=list)
-    files: dict[str, Path] = field(default_factory=dict)
-    transcript_text: str = ""
-    summary_text: str = ""
-    error: str | None = None
-    finished_at: float | None = None
-    cancelled: bool = False
-    active_proc: subprocess.Popen[str] | None = None
-    lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def append_log(self, line: str) -> None:
-        text = line.rstrip("\r\n")
-        if not text:
-            return
-        with self.lock:
-            self.logs.append(text)
-            if len(self.logs) > 400:
-                self.logs = self.logs[-400:]
-
-    def to_dict(self) -> dict:
-        with self.lock:
-            elapsed = (self.finished_at or time.time()) - self.created_at
-            return {
-                "id": self.id,
-                "filename": self.filename,
-                "status": self.status,
-                "phase_label": self.phase_label,
-                "progress": self.progress,
-                "elapsed_seconds": round(elapsed, 1),
-                "logs": self.logs[-150:],
-                "files": [
-                    {
-                        "kind": kind,
-                        "name": path.name,
-                        "size": path.stat().st_size if path.is_file() else 0,
-                        "url": f"/api/jobs/{self.id}/files/{urllib.parse.quote(path.name)}",
-                    }
-                    for kind, path in self.files.items()
-                    if path.is_file()
-                ],
-                "transcript_text": self.transcript_text,
-                "summary_text": self.summary_text,
-                "error": self.error,
-                "output_dir": str(self.output_dir),
-            }
+DOWNLOAD_CONTENT_TYPES = {
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".srt": "application/x-subrip; charset=utf-8",
+    ".wav": "audio/wav",
+}
 
 
-JOBS: dict[str, Job] = {}
-JOBS_LOCK = threading.Lock()
+class TranscriberServer(ThreadingHTTPServer):
+    """HTTP server holding a scoped JobStore instance (no module-level mutable globals)."""
 
-
-def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict) -> None:
-    """Execute transcription pipeline -> optional OpenCode Go summary in background."""
-    try:
-        output_prefix = job.output_dir / sanitize_stem(job.filename)
-
-        def on_phase(status: str, label: str) -> None:
-            with job.lock:
-                job.status = status
-                job.phase_label = label
-                if status == "transcribing":
-                    job.progress = 0
-
-        def on_progress(pct: int) -> None:
-            with job.lock:
-                job.progress = pct
-                job.phase_label = f"Transcribing with whisper.cpp ({pct}%)..."
-
-        def register_proc(proc: subprocess.Popen[str] | None) -> None:
-            with job.lock:
-                job.active_proc = proc
-
-        def is_cancelled() -> bool:
-            with job.lock:
-                return job.cancelled
-
-        options = PipelineOptions(
-            model=opts["model"],
-            language=opts["language"],
-            threads=int(opts["threads"]),
-            audio_track=int(opts.get("audio_track", 0)),
-            mix_tracks=bool(opts.get("mix_tracks")),
-            keep_audio=bool(opts.get("keep_audio")),
-            srt=bool(opts.get("srt")),
-            timestamps=bool(opts.get("timestamps")),
-            no_gpu=bool(opts.get("no_gpu")),
-            cache_dir=DEFAULT_CACHE_DIR,
-        )
-        hooks = PipelineHooks(
-            on_phase=on_phase,
-            on_progress=on_progress,
-            on_log=job.append_log,
-            on_transcript_line=job.append_log,
-            register_proc=register_proc,
-            is_cancelled=is_cancelled,
-        )
-
-        result = run_transcription_pipeline(
-            media_path=upload_path,
-            output_prefix=output_prefix,
-            options=options,
-            hooks=hooks,
-            display_name=job.filename,
-        )
-
-        with job.lock:
-            job.progress = 100
-            job.transcript_text = result.transcript_text
-            job.files["transcript"] = result.transcript_path
-            if result.kept_audio_path is not None:
-                job.files["audio"] = result.kept_audio_path
-            if result.srt_path is not None:
-                job.files["srt"] = result.srt_path
-            if result.timestamps_path is not None:
-                job.files["timestamps"] = result.timestamps_path
-
-        # Optional OpenCode Go summarization
-        if opts.get("summarize"):
-            with job.lock:
-                if job.cancelled:
-                    return
-                job.status = "summarizing"
-                job.phase_label = "Summarizing with OpenCode Go..."
-
-            config = load_config()
-            api_key = config.require_llm_api_key()
-            llm_model = (opts.get("llm_model") or "").strip() or config.llm_model
-            system_prompt = resolve_system_prompt(
-                style=opts.get("summary_style", "meeting"),
-                custom_prompt=opts.get("custom_prompt"),
-            )
-
-            job.append_log(f"Sending transcript to OpenCode Go model '{llm_model}'...")
-            summary_path = output_path_for(output_prefix, ".summary.md")
-            client = LLMClient(config.llm_base_url, api_key)
-            summary_text = client.summarize_file(
-                transcript_path=result.transcript_path,
-                summary_path=summary_path,
-                model=llm_model,
-                system_prompt=system_prompt,
-            )
-            with job.lock:
-                job.summary_text = summary_text
-                job.files["summary"] = summary_path
-            job.append_log(f"Summary saved to {summary_path.name}")
-
-        with job.lock:
-            job.status = "done"
-            job.phase_label = "Completed"
-            job.finished_at = time.time()
-
-    except CancelledError:
-        return
-    except Exception as exc:
-        with job.lock:
-            if not job.cancelled:
-                job.status = "error"
-                job.phase_label = "Failed"
-                job.error = str(exc)
-                job.finished_at = time.time()
-        job.append_log(f"ERROR: {exc}")
-    finally:
-        # Always delete the temporary uploaded audio/video file
-        shutil.rmtree(upload_tmp_dir, ignore_errors=True)
+    def __init__(self, server_address: tuple[str, int], job_store: JobStore) -> None:
+        self.job_store = job_store
+        super().__init__(server_address, TranscriberHandler)
 
 
 class TranscriberHandler(BaseHTTPRequestHandler):
     server_version = "AudioTranscriberUI/1.0"
+    server: TranscriberServer
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
-        # Keep console output concise (suppress noisy polling GET logs)
         if args and isinstance(args[0], str) and args[0].startswith("GET /api/jobs"):
             return
         super().log_message(format, *args)
@@ -243,9 +67,18 @@ class TranscriberHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _serve_download(self, target: Path) -> None:
+        ctype = DOWNLOAD_CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(target.stat().st_size))
+        self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
+        self.end_headers()
+        with target.open("rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+
     def do_GET(self) -> None:  # noqa: N802
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+        path = urllib.parse.urlparse(self.path).path
 
         if path in {"/", "/index.html"}:
             index_file = STATIC_DIR / "index.html"
@@ -287,180 +120,111 @@ class TranscriberHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/jobs":
-            with JOBS_LOCK:
-                jobs_list = [
-                    j.to_dict()
-                    for j in sorted(JOBS.values(), key=lambda x: x.created_at, reverse=True)
-                ]
-            self.send_json({"jobs": jobs_list})
+            self.send_json({"jobs": self.server.job_store.list_jobs()})
             return
 
-        # GET /api/jobs/<job_id>/files/<filename>
         parts = [p for p in path.split("/") if p]
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "files":
-            job_id = parts[2]
-            req_name = urllib.parse.unquote(parts[4])
-            with JOBS_LOCK:
-                job = JOBS.get(job_id)
-            if not job:
-                self.send_error(HTTPStatus.NOT_FOUND, "Job not found")
-                return
-            target: Path | None = None
-            with job.lock:
-                for file_path in job.files.values():
-                    if file_path.name == req_name and file_path.is_file():
-                        target = file_path
-                        break
+            target = self.server.job_store.get_file(parts[2], urllib.parse.unquote(parts[4]))
             if target is None:
                 self.send_error(HTTPStatus.NOT_FOUND, "File not found")
                 return
-            ctype = "application/octet-stream"
-            if target.suffix == ".txt":
-                ctype = "text/plain; charset=utf-8"
-            elif target.suffix == ".md":
-                ctype = "text/markdown; charset=utf-8"
-            elif target.suffix == ".srt":
-                ctype = "application/x-subrip; charset=utf-8"
-            elif target.suffix == ".wav":
-                ctype = "audio/wav"
-
-            file_size = target.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(file_size))
-            self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
-            self.end_headers()
-            with target.open("rb") as fh:
-                shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+            self._serve_download(target)
             return
 
-        # GET /api/jobs/<job_id>
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "jobs":
-            job_id = parts[2]
-            with JOBS_LOCK:
-                job = JOBS.get(job_id)
-            if not job:
+            snapshot = self.server.job_store.get(parts[2])
+            if snapshot is None:
                 self.send_json({"error": "Job not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            self.send_json(job.to_dict())
+            self.send_json(snapshot)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        parts = [p for p in path.split("/") if p]
+        parts = [p for p in parsed.path.split("/") if p]
 
-        # POST /api/jobs/<job_id>/cancel
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "cancel":
-            job_id = parts[2]
-            with JOBS_LOCK:
-                job = JOBS.get(job_id)
-            if not job:
+            if not self.server.job_store.cancel(parts[2]):
                 self.send_json({"error": "Job not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            with job.lock:
-                job.cancelled = True
-                job.status = "cancelled"
-                job.phase_label = "Cancelled"
-                job.finished_at = time.time()
-                proc = job.active_proc
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-            job.append_log("Job cancelled by user.")
             self.send_json({"ok": True})
             return
 
-        # POST /api/jobs?<query_options>  (raw binary audio/video stream in request body)
-        if path == "/api/jobs":
-            qs = urllib.parse.parse_qs(parsed.query)
-
-            def qstr(name: str, default: str = "") -> str:
-                return qs.get(name, [default])[0]
-
-            def qbool(name: str) -> bool:
-                return qstr(name, "0").lower() in {"1", "true", "yes", "on"}
-
-            content_length_raw = self.headers.get("Content-Length")
-            if not content_length_raw:
-                self.send_json(
-                    {"error": "Missing Content-Length header"}, status=HTTPStatus.LENGTH_REQUIRED
-                )
-                return
-            try:
-                content_length = int(content_length_raw)
-            except ValueError:
-                self.send_json(
-                    {"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST
-                )
-                return
-            if content_length <= 0:
-                self.send_json({"error": "Uploaded file is empty"}, status=HTTPStatus.BAD_REQUEST)
-                return
-
-            filename = Path(qstr("filename", "recording.mp4")).name
-            ext = Path(filename).suffix.lower() or ".bin"
-            job_id = uuid.uuid4().hex[:12]
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_dir = OUTPUTS_DIR / f"{sanitize_stem(filename)}_{stamp}"
-            upload_tmp_dir = Path(tempfile.mkdtemp(prefix=f"audio_ui_{job_id}_"))
-            upload_path = upload_tmp_dir / f"input{ext}"
-
-            # Stream file body directly to disk in 1 MiB chunks (low RAM even for multi-GB .mp4)
-            remaining = content_length
-            try:
-                with upload_path.open("wb") as out_f:
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        remaining -= len(chunk)
-            except Exception as exc:
-                shutil.rmtree(upload_tmp_dir, ignore_errors=True)
-                self.send_json(
-                    {"error": f"Upload interrupted: {exc}"}, status=HTTPStatus.BAD_REQUEST
-                )
-                return
-
-            config = load_config()
-            opts = {
-                "model": qstr("model", config.whisper_model),
-                "language": qstr("language", config.whisper_language) or "auto",
-                "threads": max(1, int(qstr("threads", str(config.whisper_threads)))),
-                "audio_track": max(0, int(qstr("audio_track", "0"))),
-                "mix_tracks": qbool("mix_tracks"),
-                "keep_audio": qbool("keep_audio"),
-                "srt": qbool("srt"),
-                "timestamps": qbool("timestamps"),
-                "no_gpu": qbool("no_gpu"),
-                "summarize": qbool("summarize"),
-                "summary_style": qstr("summary_style", "meeting"),
-                "llm_model": qstr("llm_model", ""),
-                "custom_prompt": qstr("custom_prompt", ""),
-            }
-
-            job = Job(
-                id=job_id,
-                filename=filename,
-                created_at=time.time(),
-                output_dir=output_dir,
-            )
-            with JOBS_LOCK:
-                JOBS[job_id] = job
-
-            worker = threading.Thread(
-                target=run_job_worker,
-                args=(job, upload_path, upload_tmp_dir, opts),
-                daemon=True,
-            )
-            worker.start()
-
-            self.send_json({"job_id": job_id}, status=HTTPStatus.ACCEPTED)
+        if parsed.path == "/api/jobs":
+            self._handle_upload(parsed.query)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _handle_upload(self, raw_query: str) -> None:
+        qs = urllib.parse.parse_qs(raw_query)
+
+        def qstr(name: str, default: str = "") -> str:
+            return qs.get(name, [default])[0]
+
+        def qbool(name: str) -> bool:
+            return qstr(name, "0").lower() in {"1", "true", "yes", "on"}
+
+        content_length_raw = self.headers.get("Content-Length")
+        if not content_length_raw:
+            self.send_json({"error": "Missing Content-Length header"}, status=HTTPStatus.LENGTH_REQUIRED)
+            return
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if content_length <= 0:
+            self.send_json({"error": "Uploaded file is empty"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        filename = Path(qstr("filename", "recording.mp4")).name
+        ext = Path(filename).suffix.lower() or ".bin"
+        upload_tmp_dir = Path(tempfile.mkdtemp(prefix="audio_ui_"))
+        upload_path = upload_tmp_dir / f"input{ext}"
+
+        remaining = content_length
+        try:
+            with upload_path.open("wb") as out_f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception as exc:
+            shutil.rmtree(upload_tmp_dir, ignore_errors=True)
+            self.send_json({"error": f"Upload interrupted: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        config = load_config()
+        pipeline_options = PipelineOptions(
+            model=qstr("model", config.whisper_model),
+            language=qstr("language", config.whisper_language) or "auto",
+            threads=max(1, int(qstr("threads", str(config.whisper_threads)))),
+            audio_track=max(0, int(qstr("audio_track", "0"))),
+            mix_tracks=qbool("mix_tracks"),
+            keep_audio=qbool("keep_audio"),
+            srt=qbool("srt"),
+            timestamps=qbool("timestamps"),
+            no_gpu=qbool("no_gpu"),
+            cache_dir=DEFAULT_CACHE_DIR,
+        )
+        req = JobRequest(
+            filename=filename,
+            upload_path=upload_path,
+            upload_tmp_dir=upload_tmp_dir,
+            pipeline_options=pipeline_options,
+            summarize=qbool("summarize"),
+            summary_style=qstr("summary_style", "meeting"),
+            llm_model=qstr("llm_model", ""),
+            custom_prompt=qstr("custom_prompt", ""),
+        )
+        job_id = self.server.job_store.submit(req)
+        self.send_json({"job_id": job_id}, status=HTTPStatus.ACCEPTED)
 
 
 def main() -> int:
@@ -479,7 +243,7 @@ def main() -> int:
     args = parser.parse_args()
 
     url = f"http://{args.host}:{args.port}"
-    server = ThreadingHTTPServer((args.host, args.port), TranscriberHandler)
+    server = TranscriberServer((args.host, args.port), JobStore(OUTPUTS_DIR))
     print(f"audio-transcriber Web UI running at {url}")
     print("Press Ctrl+C to stop.")
 
