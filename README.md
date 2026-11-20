@@ -1,9 +1,26 @@
 # audio-transcriber
 
-CLI tool for **local GPU audio/video transcription** using [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (Vulkan / ROCm / CUDA) with optional **meeting notes & transcript cleanup** via the **OpenCode Go** API.
+Local GPU **audio & video transcription** using [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (Vulkan / ROCm / CUDA) with optional **meeting notes & transcript cleanup** via the **OpenCode Go** API.
 
-- **Interface:** Command-line (CLI) only — no web/desktop UI.
+- **Interfaces:** Local **drag-and-drop Web UI** (`web_ui.py`) + **CLI** (`transcribe.py`).
 - **Dependencies:** Python 3 standard library only (no `pip install` or `venv` required) + system `whisper-cli` and `ffmpeg`.
+
+---
+
+## Quick Start — Drag-and-Drop Web UI
+
+```bash
+cd ~/Projects/Sandbox/src/audio-transcriber
+python3 web_ui.py --open
+```
+
+This opens **`http://127.0.0.1:8765`** in your browser where you can:
+- Drag & drop **audio** (`.mp3`, `.m4a`, `.wav`, `.ogg`, `.opus`, `.flac`) or **video** (`.mp4`, `.mkv`, `.mov`, `.webm`, `.avi`) — large multi-GB `.mp4` files stream straight to disk with a live upload bar.
+- Pick Whisper model, language, multi-track video options (`--audio-track` / `Mix all tracks`), and optional `.srt` / `.wav` outputs.
+- Toggle **OpenCode Go summarization** (with a one-click **Fetch** button to list models available on your plan).
+- Watch real-time transcription progress + logs, then copy or download `.txt`, `.summary.md`, `.srt`, or `.wav`.
+
+*(Custom port: `python3 web_ui.py --port 9000`)*
 
 ---
 
@@ -12,11 +29,9 @@ CLI tool for **local GPU audio/video transcription** using [`whisper.cpp`](https
 | Item | Location | Persistence |
 | --- | --- | --- |
 | Whisper GGML model (`ggml-large-v3-turbo.bin`, ~1.6 GB) | `~/.cache/whisper-cpp/` | Cached permanently so it only downloads once (change with `--cache-dir`) |
-| Extracted 16 kHz WAV from `.mp4` / audio | System temp dir (`/tmp/whispercpp_*/`) | **Automatically deleted** when finished (use `--keep-audio` to save as `<output>.wav`) |
-| Transcript | `<input_stem>.txt` (or `<output>.txt`) | Saved to disk |
-| OpenCode Go summary (`--summarize`) | `<input_stem>.summary.md` (or `<output>.summary.md`) | Saved to disk |
-| Subtitles (`--srt`) | `<input_stem>.srt` | Saved to disk |
-| Timestamped log (`--timestamps`) | `<input_stem>.timestamps.txt` | Saved to disk |
+| Uploaded media & extracted 16 kHz WAV | System temp dir (`/tmp/audio_ui_*/` or `/tmp/whispercpp_*/`) | **Automatically deleted** when finished (use `--keep-audio` / *Keep extracted .wav* to save `<output>.wav`) |
+| Web UI outputs | `./outputs/<filename>_<timestamp>/` | Saved to disk (gitignored) |
+| CLI Transcript & Summary | `<input_stem>.txt` & `<input_stem>.summary.md` | Saved to disk |
 
 > Your original `.mp4` / audio file is **never modified** or copied into `~/.cache/`.
 
