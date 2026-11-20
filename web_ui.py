@@ -101,7 +101,8 @@ class TranscriberHandler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
 
         if path in {"/", "/index.html"}:
             self._serve_static("index.html")
@@ -117,10 +118,13 @@ class TranscriberHandler(BaseHTTPRequestHandler):
                 {
                     "has_whisper_cli": bool(shutil.which("whisper-cli")),
                     "has_ffmpeg": bool(shutil.which("ffmpeg")),
-                    "has_opencode_key": config.has_llm_api_key,
+                    "has_llm_key": config.has_llm_api_key,
+                    "is_local_llm": config.is_local_llm,
+                    "llm_ready": config.llm_ready,
                     "default_whisper_model": config.whisper_model,
                     "default_language": config.whisper_language,
                     "default_threads": config.whisper_threads,
+                    "default_llm_base_url": config.llm_base_url,
                     "default_llm_model": config.llm_model,
                     "whisper_models": list(AVAILABLE_WHISPER_MODELS.keys()),
                     "summary_styles": list(SUMMARY_PROMPTS.keys()),
@@ -130,8 +134,15 @@ class TranscriberHandler(BaseHTTPRequestHandler):
 
         if path == "/api/llm-models":
             config = load_config()
+            qs = urllib.parse.parse_qs(parsed.query)
+            base_url = (qs.get("base_url", [""])[0] or config.llm_base_url).strip()
             try:
-                models = LLMClient(config.llm_base_url, config.llm_api_key, timeout=30).list_models()
+                models = LLMClient(
+                    base_url,
+                    config.llm_api_key,
+                    timeout=30,
+                    extra_headers=config.llm_extra_headers,
+                ).list_models()
                 self.send_json({"models": models})
             except Exception as exc:
                 self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
@@ -238,6 +249,7 @@ class TranscriberHandler(BaseHTTPRequestHandler):
             pipeline_options=pipeline_options,
             summarize=qbool("summarize"),
             summary_style=qstr("summary_style", "meeting"),
+            llm_base_url=qstr("llm_base_url", ""),
             llm_model=qstr("llm_model", ""),
             custom_prompt=qstr("custom_prompt", ""),
         )

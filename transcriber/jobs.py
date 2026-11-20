@@ -40,6 +40,7 @@ class JobRequest:
     pipeline_options: PipelineOptions
     summarize: bool = False
     summary_style: str = "meeting"
+    llm_base_url: str = ""
     llm_model: str = ""
     custom_prompt: str = ""
 
@@ -103,7 +104,7 @@ class _Job:
 
 PipelineRunnerFn = Callable[..., PipelineResult]
 ConfigLoaderFn = Callable[[], AppConfig]
-LLMFactoryFn = Callable[[str, str | None], LLMClient]
+LLMFactoryFn = Callable[[str, str | None, dict[str, str]], LLMClient]
 
 
 class JobStore:
@@ -121,7 +122,9 @@ class JobStore:
         self._pipeline_runner = pipeline_runner
         self._config_loader = config_loader
         self._llm_client_factory = llm_client_factory or (
-            lambda base_url, api_key: LLMClient(base_url, api_key)
+            lambda base_url, api_key, extra_headers: LLMClient(
+                base_url, api_key, extra_headers=extra_headers
+            )
         )
         self._jobs: dict[str, _Job] = {}
         self._lock = threading.Lock()
@@ -251,19 +254,20 @@ class JobStore:
                     if job.cancelled:
                         return
                     job.status = "summarizing"
-                    job.phase_label = "Summarizing with OpenCode Go..."
+                    job.phase_label = "Summarizing with LLM..."
 
                 config = self._config_loader()
-                api_key = config.require_llm_api_key()
+                base_url = req.llm_base_url.strip() or config.llm_base_url
+                api_key = config.resolve_llm_api_key(base_url)
                 llm_model = req.llm_model.strip() or config.llm_model
                 system_prompt = resolve_system_prompt(
                     style=req.summary_style,
                     custom_prompt=req.custom_prompt,
                 )
 
-                job.append_log(f"Sending transcript to OpenCode Go model '{llm_model}'...")
+                job.append_log(f"Sending transcript to LLM model '{llm_model}' ({base_url})...")
                 summary_path = output_path_for(output_prefix, ".summary.md")
-                client = self._llm_client_factory(config.llm_base_url, api_key)
+                client = self._llm_client_factory(base_url, api_key, config.llm_extra_headers)
                 summary_text = client.summarize_file(
                     transcript_path=result.transcript_path,
                     summary_path=summary_path,

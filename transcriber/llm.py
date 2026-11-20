@@ -1,4 +1,4 @@
-"""OpenAI-compatible LLM summarization client behind a substitutable HTTP seam."""
+"""Provider-agnostic OpenAI-compatible LLM client behind a substitutable HTTP seam."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import json
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+
+from transcriber.config import is_opencode_endpoint
 
 USER_AGENT = "audio-transcriber/1.0"
 
@@ -63,9 +65,9 @@ def default_http_transport(
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenCode Go API error ({exc.code}) on {url}:\n{body}") from exc
+        raise RuntimeError(f"LLM API error ({exc.code}) on {url}:\n{body}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Failed to reach OpenCode Go API ({url}): {exc.reason}") from exc
+        raise RuntimeError(f"Failed to reach LLM API ({url}): {exc.reason}") from exc
 
 
 def resolve_system_prompt(
@@ -83,7 +85,7 @@ def resolve_system_prompt(
 
 
 class LLMClient:
-    """Deep client encapsulating headers, session IDs, model listing, and summarization."""
+    """Deep client for any OpenAI-compatible endpoint (OpenAI, OpenRouter, Groq, OpenCode, Ollama)."""
 
     def __init__(
         self,
@@ -91,21 +93,25 @@ class LLMClient:
         api_key: str | None = None,
         *,
         timeout: int = 300,
+        extra_headers: Mapping[str, str] | None = None,
         transport: HttpTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.extra_headers = dict(extra_headers or {})
         self._transport = transport or default_http_transport
 
     def _headers(self) -> dict[str, str]:
         headers = {
             "User-Agent": USER_AGENT,
-            "x-opencode-session": f"ses_{uuid.uuid4().hex}",
             "Accept": "application/json",
         }
+        if is_opencode_endpoint(self.base_url):
+            headers["x-opencode-session"] = f"ses_{uuid.uuid4().hex}"
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        headers.update(self.extra_headers)
         return headers
 
     def _request(self, path: str, payload: dict | None = None, *, timeout: int | None = None) -> dict:
@@ -115,7 +121,14 @@ class LLMClient:
     def list_models(self) -> list[str]:
         """Fetch available model IDs from GET /models."""
         resp = self._request("/models", payload=None, timeout=min(self.timeout, 30))
-        return [item["id"] for item in resp.get("data", []) if isinstance(item, dict) and item.get("id")]
+        items = resp.get("data") or resp.get("models") or []
+        result: list[str] = []
+        for item in items:
+            if isinstance(item, dict):
+                model_id = item.get("id") or item.get("name")
+                if model_id:
+                    result.append(str(model_id))
+        return result
 
     def summarize_text(self, transcript_text: str, *, model: str, system_prompt: str) -> str:
         """Send raw transcript text to POST /chat/completions and return Markdown output."""
@@ -134,7 +147,9 @@ class LLMClient:
         resp = self._request("/chat/completions", payload=payload)
         choices = resp.get("choices") or []
         if not choices:
-            raise RuntimeError(f"Unexpected response format from LLM endpoint:\n{json.dumps(resp, indent=2)}")
+            raise RuntimeError(
+                f"Unexpected response format from LLM endpoint:\n{json.dumps(resp, indent=2)}"
+            )
 
         content = choices[0].get("message", {}).get("content", "").strip()
         if not content:

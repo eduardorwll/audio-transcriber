@@ -161,7 +161,9 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = "...";
     try {
-      const res = await fetch("/api/llm-models");
+      const baseUrl = $("llmBaseUrl").value.trim();
+      const qs = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : "";
+      const res = await fetch(`/api/llm-models${qs}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to fetch models");
       const list = $("llmModelList");
@@ -216,6 +218,7 @@ function bindEvents() {
       no_gpu: $("noGpu").checked ? "1" : "0",
       summarize: $("summarize").checked ? "1" : "0",
       summary_style: $("summaryStyle").value,
+      llm_base_url: $("llmBaseUrl").value.trim(),
       llm_model: $("llmModel").value.trim(),
       custom_prompt: $("customPrompt").value.trim(),
     });
@@ -289,18 +292,26 @@ async function init() {
   const res = await fetch("/api/config");
   const cfg = await res.json();
 
+  const llmStatus = cfg.has_llm_key
+    ? "configured"
+    : cfg.is_local_llm
+      ? "local endpoint"
+      : "no key in .env";
+
   const badges = $("sysBadges");
   badges.innerHTML = `
     <span class="badge ${cfg.has_whisper_cli ? "ok" : "err"}">whisper-cli: ${cfg.has_whisper_cli ? "ready" : "missing"}</span>
     <span class="badge ${cfg.has_ffmpeg ? "ok" : "err"}">ffmpeg: ${cfg.has_ffmpeg ? "ready" : "missing"}</span>
-    <span class="badge ${cfg.has_opencode_key ? "ok" : "warn"}">OpenCode Go: ${cfg.has_opencode_key ? "configured" : "no key in .env"}</span>
+    <span class="badge ${cfg.llm_ready ? "ok" : "warn"}">LLM: ${llmStatus}</span>
   `;
 
   const kb = $("keyBadge");
-  kb.className = `badge ${cfg.has_opencode_key ? "ok" : "warn"}`;
-  kb.textContent = cfg.has_opencode_key
-    ? "API key loaded from .env"
-    : "Add OPENCODE_GO_API_KEY to .env";
+  kb.className = `badge ${cfg.llm_ready ? "ok" : "warn"}`;
+  kb.textContent = cfg.has_llm_key
+    ? "LLM_API_KEY loaded from .env"
+    : cfg.is_local_llm
+      ? "Local LLM endpoint (no API key needed)"
+      : "Add LLM_API_KEY to .env (or use localhost)";
 
   const sel = $("whisperModel");
   sel.innerHTML = "";
@@ -313,6 +324,7 @@ async function init() {
   }
   $("language").value = cfg.default_language || "auto";
   $("threads").value = cfg.default_threads || 6;
+  $("llmBaseUrl").value = cfg.default_llm_base_url || "";
   $("llmModel").value = cfg.default_llm_model || "";
 }
 

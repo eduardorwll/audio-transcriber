@@ -1,6 +1,6 @@
 # audio-transcriber
 
-Local GPU **audio & video transcription** using [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (Vulkan / ROCm / CUDA) with optional **meeting notes & transcript cleanup** via the **OpenCode Go** API.
+Local GPU **audio & video transcription** using [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (Vulkan / ROCm / CUDA) with optional **meeting notes & transcript cleanup** via **any OpenAI-compatible LLM endpoint** (OpenAI, OpenCode Go, OpenRouter, Groq, Ollama, LM Studio, etc.).
 
 - **Interfaces:** Local **drag-and-drop Web UI** (`web_ui.py`) + **CLI** (`transcribe.py`).
 - **Dependencies:** Python 3 standard library only (no `pip install` or `venv` required) + system `whisper-cli` and `ffmpeg`.
@@ -17,7 +17,7 @@ python3 web_ui.py --open
 This opens **`http://127.0.0.1:8765`** in your browser where you can:
 - Drag & drop **audio** (`.mp3`, `.m4a`, `.wav`, `.ogg`, `.opus`, `.flac`) or **video** (`.mp4`, `.mkv`, `.mov`, `.webm`, `.avi`) — large multi-GB `.mp4` files stream straight to disk with a live upload bar.
 - Pick Whisper model, language, multi-track video options (`--audio-track` / `Mix all tracks`), and optional `.srt` / `.wav` outputs.
-- Toggle **OpenCode Go summarization** (with a one-click **Fetch** button to list models available on your plan).
+- Toggle **LLM summarization** with any OpenAI-compatible base URL & model (with a one-click **Fetch** button to query `/models`).
 - Watch real-time transcription progress + logs, then copy or download `.txt`, `.summary.md`, `.srt`, or `.wav`.
 
 *(Custom port: `python3 web_ui.py --port 9000`)*
@@ -52,28 +52,38 @@ which whisper-cli ffmpeg ffprobe
 
 ---
 
-## 2. Configure OpenCode Go (Optional — Only Needed for `--summarize`)
+## 2. Configure Your LLM Endpoint (Optional — Only Needed for `--summarize`)
+
+Works with **any OpenAI-compatible API** (OpenAI, OpenCode Go, OpenRouter, Groq, Together, or local servers like Ollama / LM Studio with no API key required). Legacy `OPENCODE_GO_*` variables still work as a fallback.
 
 1. Copy the template if you don't already have `.env`:
    ```bash
    cp .env.example .env
    ```
-2. Open `.env` (already ignored by `.gitignore`) and set your API key:
+2. Open `.env` (already ignored by `.gitignore`) and configure your provider:
    ```dotenv
-   OPENCODE_GO_API_KEY=your_real_api_key_here
-   # Go subscription endpoint (for pay-as-you-go credits, use https://opencode.ai/inference/openai/v1)
-   OPENCODE_GO_BASE_URL=https://opencode.ai/inference/go/openai/v1
-   OPENCODE_GO_MODEL=kimi-k3
+   LLM_API_KEY=your_real_api_key_here
+   LLM_BASE_URL=https://api.openai.com/v1
+   LLM_MODEL=gpt-4o-mini
+
+   # Example — OpenCode Go:
+   # LLM_BASE_URL=https://opencode.ai/inference/go/openai/v1
+   # LLM_MODEL=kimi-k3
+
+   # Example — Local Ollama (no API key needed):
+   # LLM_API_KEY=
+   # LLM_BASE_URL=http://localhost:11434/v1
+   # LLM_MODEL=llama3.2
 
    WHISPER_MODEL=large-v3-turbo
    WHISPER_LANGUAGE=auto
    WHISPER_THREADS=6
    ```
-3. Verify your key and list the exact model IDs available on your plan:
+3. Verify your endpoint and list available model IDs:
    ```bash
    python3 transcribe.py --list-llm-models
    ```
-   Update `OPENCODE_GO_MODEL` in `.env` with any model ID returned by that command.
+   Update `LLM_MODEL` in `.env` with any model ID returned by that command.
 
 ---
 
@@ -155,13 +165,14 @@ python3 transcribe.py --from-transcript outputs/reuniao_atlas.txt \
 | `--timestamps` | `false` | Also save timestamped console lines to `<output>.timestamps.txt` |
 | `--no-gpu` | `false` | Force CPU-only execution (`whisper-cli -ng`) |
 | `--cache-dir` | `~/.cache/whisper-cpp` | Directory where downloaded GGML models are cached |
-| `--summarize` | `false` | Post-process transcript with OpenCode Go into `<output>.summary.md` |
+| `--summarize` | `false` | Post-process transcript with your LLM endpoint into `<output>.summary.md` |
 | `--from-transcript` | — | Skip Whisper and summarize an existing `.txt` transcript |
 | `--summary-style` | `meeting` | Prompt preset: `meeting`, `clean`, or `bullets` |
 | `--prompt` / `--prompt-file` | — | Custom system prompt string or file path |
-| `--llm-model` | `$OPENCODE_GO_MODEL` | Override OpenCode Go model ID |
-| `--list-llm-models` | `false` | List available OpenCode Go models and exit |
-| `--llm-timeout` | `300` | HTTP timeout in seconds for OpenCode Go API calls |
+| `--llm-base-url` | `$LLM_BASE_URL` | Override OpenAI-compatible endpoint base URL |
+| `--llm-model` | `$LLM_MODEL` | Override LLM model ID |
+| `--list-llm-models` | `false` | Query `GET /models` on the configured LLM endpoint and exit |
+| `--llm-timeout` | `300` | HTTP timeout in seconds for LLM API calls |
 
 ---
 
@@ -169,7 +180,7 @@ python3 transcribe.py --from-transcript outputs/reuniao_atlas.txt \
 
 - **Check if GPU is being used:** Watch the first lines printed by `whisper-cli` — you should see Vulkan / your AMD RX 7600 listed as the backend device. If it falls back to CPU, verify `ggml-vulkan` and `vulkan-radeon` are installed.
 - **"No audio stream found":** The input `.mp4` has no audio track (video-only).
-- **OpenCode Go returns 404 / invalid model:** Run `python3 transcribe.py --list-llm-models` and update `OPENCODE_GO_MODEL` in `.env` to one of the returned IDs.
+- **LLM endpoint returns 404 / invalid model:** Run `python3 transcribe.py --list-llm-models` and update `LLM_MODEL` in `.env` to one of the returned IDs.
 
 ---
 

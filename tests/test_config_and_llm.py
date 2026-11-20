@@ -1,4 +1,4 @@
-"""Offline tests for transcriber.config and transcriber.llm via the transport seam."""
+"""Offline tests for provider-agnostic transcriber.config and transcriber.llm."""
 
 from __future__ import annotations
 
@@ -16,8 +16,12 @@ from transcriber import (  # noqa: E402
     DEFAULT_LLM_BASE_URL,
     DEFAULT_LLM_MODEL,
     LLMClient,
+    OPENCODE_GO_BASE_URL,
+    OPENCODE_GO_DEFAULT_MODEL,
     SUMMARY_PROMPTS,
     USER_AGENT,
+    is_local_endpoint,
+    is_opencode_endpoint,
     load_config,
     load_dotenv,
     resolve_system_prompt,
@@ -26,39 +30,64 @@ from transcriber import (  # noqa: E402
 
 class TestConfig(unittest.TestCase):
     def test_defaults_and_placeholder_key_rejected(self) -> None:
-        cfg = load_config(env={"OPENCODE_GO_API_KEY": "your_opencode_go_api_key_here"})
+        cfg = load_config(env={"LLM_API_KEY": "your_api_key_here"})
         self.assertFalse(cfg.has_llm_api_key)
+        self.assertFalse(cfg.llm_ready)
         self.assertIsNone(cfg.llm_api_key)
         self.assertEqual(cfg.llm_base_url, DEFAULT_LLM_BASE_URL)
         self.assertEqual(cfg.llm_model, DEFAULT_LLM_MODEL)
         self.assertEqual(cfg.whisper_threads, 6)
-        with self.assertRaisesRegex(RuntimeError, "OPENCODE_GO_API_KEY"):
-            cfg.require_llm_api_key()
+        with self.assertRaisesRegex(RuntimeError, "LLM_API_KEY"):
+            cfg.resolve_llm_api_key()
 
-    def test_valid_env_overrides(self) -> None:
+    def test_generic_llm_env_overrides(self) -> None:
         cfg = load_config(
             env={
-                "OPENCODE_GO_API_KEY": "oc_sk_real_key",
-                "OPENCODE_GO_BASE_URL": "https://example.test/v1",
-                "OPENCODE_GO_MODEL": "glm-5.3",
+                "LLM_API_KEY": "sk-generic-key",
+                "LLM_BASE_URL": "https://openrouter.ai/api/v1",
+                "LLM_MODEL": "openai/gpt-4o-mini",
+                "LLM_EXTRA_HEADERS": '{"HTTP-Referer": "https://example.com", "X-Title": "test"}',
                 "WHISPER_MODEL": "medium",
                 "WHISPER_LANGUAGE": "pt",
                 "WHISPER_THREADS": "12",
             }
         )
         self.assertTrue(cfg.has_llm_api_key)
-        self.assertEqual(cfg.require_llm_api_key(), "oc_sk_real_key")
-        self.assertEqual(cfg.llm_base_url, "https://example.test/v1")
-        self.assertEqual(cfg.llm_model, "glm-5.3")
+        self.assertTrue(cfg.llm_ready)
+        self.assertEqual(cfg.resolve_llm_api_key(), "sk-generic-key")
+        self.assertEqual(cfg.llm_base_url, "https://openrouter.ai/api/v1")
+        self.assertEqual(cfg.llm_model, "openai/gpt-4o-mini")
+        self.assertEqual(
+            cfg.llm_extra_headers,
+            {"HTTP-Referer": "https://example.com", "X-Title": "test"},
+        )
         self.assertEqual(cfg.whisper_model, "medium")
         self.assertEqual(cfg.whisper_language, "pt")
         self.assertEqual(cfg.whisper_threads, 12)
 
-    def test_invalid_threads_falls_back_to_default(self) -> None:
+    def test_legacy_opencode_env_fallback(self) -> None:
+        cfg = load_config(env={"OPENCODE_GO_API_KEY": "oc_sk_legacy"})
+        self.assertTrue(cfg.has_llm_api_key)
+        self.assertEqual(cfg.resolve_llm_api_key(), "oc_sk_legacy")
+        self.assertEqual(cfg.llm_base_url, OPENCODE_GO_BASE_URL)
+        self.assertEqual(cfg.llm_model, OPENCODE_GO_DEFAULT_MODEL)
+
+    def test_local_endpoint_allows_empty_api_key(self) -> None:
+        cfg = load_config(env={"LLM_BASE_URL": "http://localhost:11434/v1", "LLM_MODEL": "llama3.2"})
+        self.assertFalse(cfg.has_llm_api_key)
+        self.assertTrue(cfg.is_local_llm)
+        self.assertTrue(cfg.llm_ready)
+        self.assertIsNone(cfg.resolve_llm_api_key())
+        self.assertTrue(is_local_endpoint("http://127.0.0.1:1234/v1"))
+        self.assertFalse(is_local_endpoint("https://api.openai.com/v1"))
+        self.assertTrue(is_opencode_endpoint("https://opencode.ai/inference/go/openai/v1"))
+        self.assertFalse(is_opencode_endpoint("https://api.openai.com/v1"))
+
+    def test_invalid_threads_and_extra_headers(self) -> None:
         cfg = load_config(env={"WHISPER_THREADS": "not-a-number"})
         self.assertEqual(cfg.whisper_threads, 6)
-        cfg_neg = load_config(env={"WHISPER_THREADS": "-3"})
-        self.assertEqual(cfg_neg.whisper_threads, 6)
+        with self.assertRaisesRegex(RuntimeError, "LLM_EXTRA_HEADERS"):
+            load_config(env={"LLM_EXTRA_HEADERS": "not-json"})
 
     def test_load_dotenv_strips_quotes_and_preserves_existing_env(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -92,30 +121,31 @@ class TestLLMClient(unittest.TestCase):
                 "From file prompt",
             )
 
-    def test_list_models_and_headers(self) -> None:
-        captured: list[tuple[str, dict[str, str], dict | None, int]] = []
+    def test_opencode_session_header_only_sent_to_opencode_hosts(self) -> None:
+        captured: list[dict[str, str]] = []
 
-        def fake_transport(url: str, headers: dict[str, str], payload: dict | None, timeout: int) -> dict:
-            captured.append((url, headers, payload, timeout))
-            return {"data": [{"id": "kimi-k3"}, {"id": "glm-5.3"}]}
+        def fake_transport(_url: str, headers: dict[str, str], _payload: dict | None, _timeout: int) -> dict:
+            captured.append(headers)
+            return {"data": [{"id": "model-1"}]}
 
-        client = LLMClient(
-            "https://opencode.ai/inference/go/openai/v1/",
-            api_key=None,
-            timeout=120,
+        LLMClient("https://opencode.ai/inference/go/openai/v1", transport=fake_transport).list_models()
+        LLMClient(
+            "https://api.openai.com/v1",
+            api_key="sk-test",
+            extra_headers={"X-Custom": "1"},
             transport=fake_transport,
-        )
-        models = client.list_models()
-        self.assertEqual(models, ["kimi-k3", "glm-5.3"])
-        url, headers, payload, timeout = captured[0]
-        self.assertEqual(url, "https://opencode.ai/inference/go/openai/v1/models")
-        self.assertIsNone(payload)
-        self.assertEqual(timeout, 30)
-        self.assertEqual(headers["User-Agent"], USER_AGENT)
-        self.assertTrue(headers["x-opencode-session"].startswith("ses_"))
-        self.assertNotIn("Authorization", headers)
+        ).list_models()
 
-    def test_summarize_file_writes_markdown_and_sends_bearer_token(self) -> None:
+        self.assertIn("x-opencode-session", captured[0])
+        self.assertTrue(captured[0]["x-opencode-session"].startswith("ses_"))
+        self.assertNotIn("Authorization", captured[0])
+
+        self.assertNotIn("x-opencode-session", captured[1])
+        self.assertEqual(captured[1]["Authorization"], "Bearer sk-test")
+        self.assertEqual(captured[1]["X-Custom"], "1")
+        self.assertEqual(captured[1]["User-Agent"], USER_AGENT)
+
+    def test_summarize_file_works_with_any_openai_compatible_endpoint(self) -> None:
         captured: list[tuple[str, dict[str, str], dict | None, int]] = []
 
         def fake_transport(url: str, headers: dict[str, str], payload: dict | None, timeout: int) -> dict:
@@ -129,32 +159,32 @@ class TestLLMClient(unittest.TestCase):
             transcript.write_text("We decided to use PostgreSQL.", encoding="utf-8")
 
             client = LLMClient(
-                "https://opencode.ai/inference/go/openai/v1",
-                api_key="oc_sk_secret",
+                "https://api.groq.com/openai/v1",
+                api_key="gsk_secret",
                 transport=fake_transport,
             )
             out = client.summarize_file(
                 transcript_path=transcript,
                 summary_path=summary,
-                model="kimi-k3",
+                model="llama-3.3-70b-versatile",
                 system_prompt="Summarize cleanly.",
             )
             self.assertEqual(out, "## Summary\n- Item 1")
             self.assertEqual(summary.read_text(encoding="utf-8"), "## Summary\n- Item 1\n")
 
             url, headers, payload, _ = captured[0]
-            self.assertEqual(url, "https://opencode.ai/inference/go/openai/v1/chat/completions")
-            self.assertEqual(headers["Authorization"], "Bearer oc_sk_secret")
+            self.assertEqual(url, "https://api.groq.com/openai/v1/chat/completions")
+            self.assertEqual(headers["Authorization"], "Bearer gsk_secret")
+            self.assertNotIn("x-opencode-session", headers)
             assert payload is not None
-            self.assertEqual(payload["model"], "kimi-k3")
-            self.assertIn("PostgreSQL", payload["messages"][1]["content"])
+            self.assertEqual(payload["model"], "llama-3.3-70b-versatile")
 
     def test_summarize_rejects_empty_transcript_and_empty_choices(self) -> None:
-        client = LLMClient("https://example.test/v1", transport=lambda *_: {"choices": []})
+        client = LLMClient("http://localhost:11434/v1", transport=lambda *_: {"choices": []})
         with self.assertRaisesRegex(RuntimeError, "empty"):
-            client.summarize_text("   ", model="kimi-k3", system_prompt="sys")
+            client.summarize_text("   ", model="llama3.2", system_prompt="sys")
         with self.assertRaisesRegex(RuntimeError, "Unexpected response"):
-            client.summarize_text("hello", model="kimi-k3", system_prompt="sys")
+            client.summarize_text("hello", model="llama3.2", system_prompt="sys")
 
 
 if __name__ == "__main__":

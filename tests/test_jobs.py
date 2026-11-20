@@ -56,9 +56,9 @@ class TestJobStore(unittest.TestCase):
             store = JobStore(
                 outputs_dir=td / "outputs",
                 pipeline_runner=fake_pipeline,
-                config_loader=lambda: AppConfig(llm_api_key="oc_sk_test", llm_model="kimi-k3"),
-                llm_client_factory=lambda base_url, api_key: LLMClient(
-                    base_url, api_key, transport=fake_transport
+                config_loader=lambda: AppConfig(llm_api_key="sk-test", llm_model="gpt-4o-mini"),
+                llm_client_factory=lambda base_url, api_key, extra_headers: LLMClient(
+                    base_url, api_key, extra_headers=extra_headers, transport=fake_transport
                 ),
             )
             job_id = store.submit(

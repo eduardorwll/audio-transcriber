@@ -11,7 +11,7 @@
     <header>
       <div>
         <h1>audio-transcriber</h1>
-        <p class="subtitle">Local GPU transcription (<code>whisper.cpp</code>) + OpenCode Go summarization</p>
+        <p class="subtitle">Local GPU transcription (<code>whisper.cpp</code>) + OpenAI-compatible LLM summarization</p>
       </div>
       <div class="badges" id="sysBadges">
         <span class="badge">Checking system...</span>
@@ -66,7 +66,7 @@
         <div class="llm-header">
           <label class="check" style="font-weight: 600;">
             <input type="checkbox" id="summarize" />
-            Summarize / clean up with OpenCode Go
+            Summarize / clean up with LLM (OpenAI-compatible)
           </label>
           <span class="badge" id="keyBadge">Checking .env...</span>
         </div>
@@ -82,9 +82,13 @@
               </select>
             </label>
             <label class="field">
-              OpenCode Go Model
+              LLM Endpoint Base URL
+              <input type="text" id="llmBaseUrl" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label class="field">
+              LLM Model
               <div class="inline-row">
-                <input type="text" id="llmModel" list="llmModelList" placeholder="kimi-k3" />
+                <input type="text" id="llmModel" list="llmModelList" placeholder="gpt-4o-mini, kimi-k3..." />
                 <datalist id="llmModelList"></datalist>
                 <button type="button" class="btn small" id="fetchModelsBtn">Fetch</button>
               </div>
