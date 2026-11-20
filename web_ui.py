@@ -137,7 +137,7 @@ def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict
 
         keep_audio = bool(opts.get("keep_audio"))
         wav_path = (
-            output_prefix.with_suffix(".wav")
+            output_prefix.with_name(f"{output_prefix.name}.wav")
             if keep_audio
             else upload_tmp_dir / "audio_16k.wav"
         )
@@ -275,15 +275,16 @@ def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict
         if rc != 0:
             raise RuntimeError(f"whisper-cli exited with code {rc}")
 
-        txt_path = output_prefix.with_suffix(".txt")
+        txt_path = output_prefix.with_name(f"{output_prefix.name}.txt")
+        srt_path = output_prefix.with_name(f"{output_prefix.name}.srt")
         transcript_text = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
         with job.lock:
             job.progress = 100
             job.transcript_text = transcript_text
             if txt_path.is_file():
                 job.files["transcript"] = txt_path
-            if opts.get("srt") and output_prefix.with_suffix(".srt").is_file():
-                job.files["srt"] = output_prefix.with_suffix(".srt")
+            if opts.get("srt") and srt_path.is_file():
+                job.files["srt"] = srt_path
             if opts.get("timestamps") and ts_path.is_file():
                 job.files["timestamps"] = ts_path
 

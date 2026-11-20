@@ -271,7 +271,7 @@ def run_whisper_cpp(
     kept_wav_path: Path | None = None
     with tempfile.TemporaryDirectory(prefix="whispercpp_") as tmp_dir:
         if keep_audio:
-            wav_path = output_prefix.with_suffix(".wav")
+            wav_path = output_prefix.with_name(f"{output_prefix.name}.wav")
             kept_wav_path = wav_path
         else:
             wav_path = Path(tmp_dir) / "audio_16k.wav"
@@ -341,7 +341,7 @@ def run_whisper_cpp(
             if ts_file is not None:
                 ts_file.close()
 
-    return output_prefix.with_suffix(".txt"), kept_wav_path
+    return output_prefix.with_name(f"{output_prefix.name}.txt"), kept_wav_path
 
 
 def opencode_request(
@@ -601,11 +601,15 @@ def main() -> int:
             if not transcript_path.is_file():
                 print(f"Error: transcript file not found: {transcript_path}", file=sys.stderr)
                 return 1
-            output_prefix = (
-                args.output.expanduser().resolve().with_suffix("")
-                if args.output
-                else transcript_path.with_suffix("")
-            )
+            if args.output:
+                out_resolved = args.output.expanduser().resolve()
+                output_prefix = (
+                    out_resolved.with_suffix("")
+                    if out_resolved.suffix.lower() in {".txt", ".srt", ".vtt", ".json", ".md"}
+                    else out_resolved
+                )
+            else:
+                output_prefix = transcript_path.with_suffix("")
             should_summarize = True
         else:
             if args.media is None:
