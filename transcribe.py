@@ -22,8 +22,9 @@ from pathlib import Path
 
 HF_MODEL_BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "whisper-cpp"
-DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/zen/go/v1"
-DEFAULT_OPENCODE_MODEL = "kimi-k2.5"
+DEFAULT_OPENCODE_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+DEFAULT_OPENCODE_MODEL = "kimi-k3"
+USER_AGENT = "audio-transcriber/1.0"
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts"}
 
 AVAILABLE_WHISPER_MODELS = {
@@ -345,18 +346,20 @@ def run_whisper_cpp(
 
 def opencode_request(
     base_url: str,
-    api_key: str,
+    api_key: str | None,
     path: str,
     payload: dict | None = None,
     timeout: int = 300,
 ) -> dict:
-    """Perform a JSON HTTP request against the OpenCode Go API."""
+    """Perform a JSON HTTP request against the OpenCode Console Inference / Go API."""
     url = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
     headers = {
-        "Authorization": f"Bearer {api_key}",
-        "x-opencode-session": str(uuid.uuid4()),
+        "User-Agent": USER_AGENT,
+        "x-opencode-session": f"ses_{uuid.uuid4().hex}",
         "Accept": "application/json",
     }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -373,8 +376,8 @@ def opencode_request(
         raise RuntimeError(f"Failed to reach OpenCode Go API ({url}): {exc.reason}") from exc
 
 
-def list_opencode_models(base_url: str, api_key: str) -> None:
-    """Fetch and print models available on the OpenCode Go API."""
+def list_opencode_models(base_url: str, api_key: str | None = None) -> None:
+    """Fetch and print models available on the OpenCode Go / Inference API."""
     resp = opencode_request(base_url, api_key, "/models", payload=None, timeout=30)
     models = resp.get("data", [])
     if not models:
@@ -585,7 +588,9 @@ def main() -> int:
 
     try:
         if args.list_llm_models:
-            base_url, api_key, _ = get_opencode_config(args)
+            base_url = os.environ.get("OPENCODE_GO_BASE_URL", DEFAULT_OPENCODE_BASE_URL).strip()
+            raw_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
+            api_key = raw_key if (raw_key and raw_key != "your_opencode_go_api_key_here") else None
             list_opencode_models(base_url, api_key)
             return 0
 

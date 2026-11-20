@@ -404,13 +404,8 @@ class TranscriberHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/llm-models":
-            api_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
-            if not api_key or api_key == "your_opencode_go_api_key_here":
-                self.send_json(
-                    {"error": "OPENCODE_GO_API_KEY is not set in .env"},
-                    status=HTTPStatus.BAD_REQUEST,
-                )
-                return
+            raw_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
+            api_key = raw_key if (raw_key and raw_key != "your_opencode_go_api_key_here") else None
             base_url = os.environ.get(
                 "OPENCODE_GO_BASE_URL", transcribe.DEFAULT_OPENCODE_BASE_URL
             ).strip()

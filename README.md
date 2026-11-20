@@ -61,8 +61,9 @@ which whisper-cli ffmpeg ffprobe
 2. Open `.env` (already ignored by `.gitignore`) and set your API key:
    ```dotenv
    OPENCODE_GO_API_KEY=your_real_api_key_here
-   OPENCODE_GO_BASE_URL=https://opencode.ai/zen/go/v1
-   OPENCODE_GO_MODEL=kimi-k2.5
+   # Go subscription endpoint (for pay-as-you-go credits, use https://opencode.ai/inference/openai/v1)
+   OPENCODE_GO_BASE_URL=https://opencode.ai/inference/go/openai/v1
+   OPENCODE_GO_MODEL=kimi-k3
 
    WHISPER_MODEL=large-v3-turbo
    WHISPER_LANGUAGE=auto
