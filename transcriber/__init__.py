@@ -1,5 +1,22 @@
-"""Deep transcription pipeline package shared by CLI and Web UI adapters."""
+"""Deep transcription, configuration, and LLM package shared by CLI and Web UI adapters."""
 
+from transcriber.config import (
+    DEFAULT_LLM_BASE_URL,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_WHISPER_LANGUAGE,
+    DEFAULT_WHISPER_MODEL,
+    DEFAULT_WHISPER_THREADS,
+    AppConfig,
+    load_config,
+    load_dotenv,
+)
+from transcriber.llm import (
+    SUMMARY_PROMPTS,
+    USER_AGENT,
+    HttpTransport,
+    LLMClient,
+    resolve_system_prompt,
+)
 from transcriber.media import VIDEO_EXTENSIONS, extract_audio_to_wav, probe_audio_streams
 from transcriber.pipeline import (
     CancelledError,
@@ -19,17 +36,30 @@ from transcriber.whisper import (
 
 __all__ = [
     "AVAILABLE_WHISPER_MODELS",
+    "AppConfig",
     "CancelledError",
     "DEFAULT_CACHE_DIR",
+    "DEFAULT_LLM_BASE_URL",
+    "DEFAULT_LLM_MODEL",
+    "DEFAULT_WHISPER_LANGUAGE",
+    "DEFAULT_WHISPER_MODEL",
+    "DEFAULT_WHISPER_THREADS",
     "HF_MODEL_BASE",
+    "HttpTransport",
+    "LLMClient",
     "PROGRESS_RE",
     "PipelineHooks",
     "PipelineOptions",
     "PipelineResult",
+    "SUMMARY_PROMPTS",
+    "USER_AGENT",
     "VIDEO_EXTENSIONS",
     "download_whisper_model",
     "extract_audio_to_wav",
+    "load_config",
+    "load_dotenv",
     "output_path_for",
     "probe_audio_streams",
+    "resolve_system_prompt",
     "run_transcription_pipeline",
 ]

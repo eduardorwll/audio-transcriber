@@ -10,11 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -27,13 +25,17 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import transcribe
 from transcriber import (
+    AVAILABLE_WHISPER_MODELS,
     CancelledError,
     DEFAULT_CACHE_DIR,
+    LLMClient,
     PipelineHooks,
     PipelineOptions,
+    SUMMARY_PROMPTS,
+    load_config,
     output_path_for,
+    resolve_system_prompt,
     run_transcription_pipeline,
 )
 
@@ -181,36 +183,23 @@ def run_job_worker(job: Job, upload_path: Path, upload_tmp_dir: Path, opts: dict
                 job.status = "summarizing"
                 job.phase_label = "Summarizing with OpenCode Go..."
 
-            api_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
-            if not api_key or api_key == "your_opencode_go_api_key_here":
-                raise RuntimeError(
-                    "OPENCODE_GO_API_KEY is not configured in .env. "
-                    "Transcript was saved, but summarization could not run."
-                )
-            base_url = os.environ.get(
-                "OPENCODE_GO_BASE_URL", transcribe.DEFAULT_OPENCODE_BASE_URL
-            ).strip()
-            llm_model = (
-                (opts.get("llm_model") or "").strip()
-                or os.environ.get("OPENCODE_GO_MODEL", transcribe.DEFAULT_OPENCODE_MODEL).strip()
-            )
-            custom_prompt = (opts.get("custom_prompt") or "").strip()
-            style = opts.get("summary_style", "meeting")
-            system_prompt = custom_prompt or transcribe.SUMMARY_PROMPTS.get(
-                style, transcribe.SUMMARY_PROMPTS["meeting"]
+            config = load_config()
+            api_key = config.require_llm_api_key()
+            llm_model = (opts.get("llm_model") or "").strip() or config.llm_model
+            system_prompt = resolve_system_prompt(
+                style=opts.get("summary_style", "meeting"),
+                custom_prompt=opts.get("custom_prompt"),
             )
 
             job.append_log(f"Sending transcript to OpenCode Go model '{llm_model}'...")
             summary_path = output_path_for(output_prefix, ".summary.md")
-            transcribe.summarize_with_opencode(
+            client = LLMClient(config.llm_base_url, api_key)
+            summary_text = client.summarize_file(
                 transcript_path=result.transcript_path,
                 summary_path=summary_path,
-                base_url=base_url,
-                api_key=api_key,
                 model=llm_model,
                 system_prompt=system_prompt,
             )
-            summary_text = summary_path.read_text(encoding="utf-8").strip()
             with job.lock:
                 job.summary_text = summary_text
                 job.files["summary"] = summary_path
@@ -272,34 +261,26 @@ class TranscriberHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/config":
-            api_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
-            has_key = bool(api_key and api_key != "your_opencode_go_api_key_here")
+            config = load_config()
             self.send_json(
                 {
                     "has_whisper_cli": bool(shutil.which("whisper-cli")),
                     "has_ffmpeg": bool(shutil.which("ffmpeg")),
-                    "has_opencode_key": has_key,
-                    "default_whisper_model": os.environ.get("WHISPER_MODEL", "large-v3-turbo"),
-                    "default_language": os.environ.get("WHISPER_LANGUAGE", "auto"),
-                    "default_threads": int(os.environ.get("WHISPER_THREADS", "6")),
-                    "default_llm_model": os.environ.get(
-                        "OPENCODE_GO_MODEL", transcribe.DEFAULT_OPENCODE_MODEL
-                    ),
-                    "whisper_models": list(transcribe.AVAILABLE_WHISPER_MODELS.keys()),
-                    "summary_styles": list(transcribe.SUMMARY_PROMPTS.keys()),
+                    "has_opencode_key": config.has_llm_api_key,
+                    "default_whisper_model": config.whisper_model,
+                    "default_language": config.whisper_language,
+                    "default_threads": config.whisper_threads,
+                    "default_llm_model": config.llm_model,
+                    "whisper_models": list(AVAILABLE_WHISPER_MODELS.keys()),
+                    "summary_styles": list(SUMMARY_PROMPTS.keys()),
                 }
             )
             return
 
         if path == "/api/llm-models":
-            raw_key = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
-            api_key = raw_key if (raw_key and raw_key != "your_opencode_go_api_key_here") else None
-            base_url = os.environ.get(
-                "OPENCODE_GO_BASE_URL", transcribe.DEFAULT_OPENCODE_BASE_URL
-            ).strip()
+            config = load_config()
             try:
-                resp = transcribe.opencode_request(base_url, api_key, "/models", timeout=30)
-                models = [m.get("id") for m in resp.get("data", []) if m.get("id")]
+                models = LLMClient(config.llm_base_url, config.llm_api_key, timeout=30).list_models()
                 self.send_json({"models": models})
             except Exception as exc:
                 self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
@@ -443,10 +424,11 @@ class TranscriberHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            config = load_config()
             opts = {
-                "model": qstr("model", os.environ.get("WHISPER_MODEL", "large-v3-turbo")),
-                "language": qstr("language", os.environ.get("WHISPER_LANGUAGE", "auto")) or "auto",
-                "threads": max(1, int(qstr("threads", os.environ.get("WHISPER_THREADS", "6")))),
+                "model": qstr("model", config.whisper_model),
+                "language": qstr("language", config.whisper_language) or "auto",
+                "threads": max(1, int(qstr("threads", str(config.whisper_threads)))),
                 "audio_track": max(0, int(qstr("audio_track", "0"))),
                 "mix_tracks": qbool("mix_tracks"),
                 "keep_audio": qbool("keep_audio"),
@@ -482,7 +464,7 @@ class TranscriberHandler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    transcribe.load_dotenv([Path.cwd() / ".env", APP_DIR / ".env"])
+    load_config([Path.cwd() / ".env", APP_DIR / ".env"])
 
     parser = argparse.ArgumentParser(
         description="Launch the local drag-and-drop Web UI for audio-transcriber."
