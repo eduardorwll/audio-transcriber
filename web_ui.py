@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import tempfile
 import threading
 import urllib.parse
+import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +34,29 @@ from transcriber import (
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 OUTPUTS_DIR = APP_DIR / "outputs"
+
+
+def default_dotenv_paths() -> list[Path]:
+    """Return ordered .env search paths (CWD, next to AppImage, XDG config, app dir)."""
+    paths: list[Path] = [Path.cwd() / ".env"]
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        paths.append(Path(appimage).resolve().parent / ".env")
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    paths.append(xdg_config / "audio-transcriber" / ".env")
+    paths.append(APP_DIR / ".env")
+    return paths
+
+
+def resolve_outputs_dir() -> Path:
+    """Resolve a writable outputs directory (XDG data dir when packaged as AppImage)."""
+    override = os.environ.get("AUDIO_TRANSCRIBER_OUTPUTS_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.environ.get("APPIMAGE") or not os.access(APP_DIR, os.W_OK):
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        return xdg_data / "audio-transcriber" / "outputs"
+    return OUTPUTS_DIR
 
 DOWNLOAD_CONTENT_TYPES = {
     ".txt": "text/plain; charset=utf-8",
@@ -55,11 +80,14 @@ class TranscriberServer(ThreadingHTTPServer):
 
     def __init__(self, server_address: tuple[str, int], job_store: JobStore) -> None:
         self.job_store = job_store
+        self.uploads_lock = threading.Lock()
+        self.pending_uploads: dict[str, tuple[Path, Path, str]] = {}
         super().__init__(server_address, TranscriberHandler)
 
 
 class TranscriberHandler(BaseHTTPRequestHandler):
-    server_version = "AudioTranscriberUI/1.0"
+    protocol_version = "HTTP/1.1"
+    server_version = "AudioTranscriberUI/1.1"
     server: TranscriberServer
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
@@ -171,24 +199,18 @@ class TranscriberHandler(BaseHTTPRequestHandler):
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
-    def do_POST(self) -> None:  # noqa: N802
-        parsed = urllib.parse.urlparse(self.path)
-        parts = [p for p in parsed.path.split("/") if p]
+    def _maybe_send_continue(self) -> None:
+        if self.headers.get("Expect", "").strip().lower() == "100-continue":
+            self.send_response_only(HTTPStatus.CONTINUE)
+            self.end_headers()
 
-        if len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "cancel":
-            if not self.server.job_store.cancel(parts[2]):
-                self.send_json({"error": "Job not found"}, status=HTTPStatus.NOT_FOUND)
-                return
-            self.send_json({"ok": True})
-            return
-
-        if parsed.path == "/api/jobs":
-            self._handle_upload(parsed.query)
-            return
-
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-
-    def _handle_upload(self, raw_query: str) -> None:
+    def _submit_from_query(
+        self,
+        raw_query: str,
+        filename: str,
+        upload_path: Path,
+        upload_tmp_dir: Path,
+    ) -> None:
         qs = urllib.parse.parse_qs(raw_query)
 
         def qstr(name: str, default: str = "") -> str:
@@ -196,38 +218,6 @@ class TranscriberHandler(BaseHTTPRequestHandler):
 
         def qbool(name: str) -> bool:
             return qstr(name, "0").lower() in {"1", "true", "yes", "on"}
-
-        content_length_raw = self.headers.get("Content-Length")
-        if not content_length_raw:
-            self.send_json({"error": "Missing Content-Length header"}, status=HTTPStatus.LENGTH_REQUIRED)
-            return
-        try:
-            content_length = int(content_length_raw)
-        except ValueError:
-            self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
-            return
-        if content_length <= 0:
-            self.send_json({"error": "Uploaded file is empty"}, status=HTTPStatus.BAD_REQUEST)
-            return
-
-        filename = Path(qstr("filename", "recording.mp4")).name
-        ext = Path(filename).suffix.lower() or ".bin"
-        upload_tmp_dir = Path(tempfile.mkdtemp(prefix="audio_ui_"))
-        upload_path = upload_tmp_dir / f"input{ext}"
-
-        remaining = content_length
-        try:
-            with upload_path.open("wb") as out_f:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-                    remaining -= len(chunk)
-        except Exception as exc:
-            shutil.rmtree(upload_tmp_dir, ignore_errors=True)
-            self.send_json({"error": f"Upload interrupted: {exc}"}, status=HTTPStatus.BAD_REQUEST)
-            return
 
         config = load_config()
         pipeline_options = PipelineOptions(
@@ -256,9 +246,178 @@ class TranscriberHandler(BaseHTTPRequestHandler):
         job_id = self.server.job_store.submit(req)
         self.send_json({"job_id": job_id}, status=HTTPStatus.ACCEPTED)
 
+    def do_PUT(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "uploads":
+            self._handle_upload_chunk(parts[2])
+            return
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "uploads":
+            with self.server.uploads_lock:
+                entry = self.server.pending_uploads.pop(parts[2], None)
+            if entry is not None:
+                shutil.rmtree(entry[0], ignore_errors=True)
+            self.send_json({"ok": True})
+            return
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs" and parts[3] == "cancel":
+            if not self.server.job_store.cancel(parts[2]):
+                self.send_json({"error": "Job not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self.send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/uploads":
+            self._handle_upload_init(parsed.query)
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "uploads" and parts[3] == "commit":
+            self._handle_upload_commit(parts[2], parsed.query)
+            return
+
+        if parsed.path == "/api/jobs":
+            self._handle_upload(parsed.query)
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _handle_upload_init(self, raw_query: str) -> None:
+        qs = urllib.parse.parse_qs(raw_query)
+        filename = Path(qs.get("filename", ["recording.mp4"])[0]).name
+        ext = Path(filename).suffix.lower() or ".bin"
+        upload_tmp_dir = Path(tempfile.mkdtemp(prefix="audio_ui_"))
+        upload_path = upload_tmp_dir / f"input{ext}"
+        upload_path.touch()
+        upload_id = uuid.uuid4().hex
+        with self.server.uploads_lock:
+            self.server.pending_uploads[upload_id] = (upload_tmp_dir, upload_path, filename)
+        self.send_json({"upload_id": upload_id}, status=HTTPStatus.CREATED)
+
+    def _handle_upload_chunk(self, upload_id: str) -> None:
+        with self.server.uploads_lock:
+            entry = self.server.pending_uploads.get(upload_id)
+        if entry is None:
+            self.send_json({"error": "Upload session not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+        _tmp_dir, upload_path, _filename = entry
+
+        content_length_raw = self.headers.get("Content-Length")
+        if not content_length_raw:
+            self.send_json({"error": "Missing Content-Length header"}, status=HTTPStatus.LENGTH_REQUIRED)
+            return
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if content_length < 0:
+            self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        self._maybe_send_continue()
+        remaining = content_length
+        try:
+            with upload_path.open("ab") as out_f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception as exc:
+            self.send_json({"error": f"Chunk upload interrupted: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if remaining > 0:
+            self.send_json({"error": "Chunk upload truncated"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        self.send_json({"ok": True, "received": content_length})
+
+    def _handle_upload_commit(self, upload_id: str, raw_query: str) -> None:
+        with self.server.uploads_lock:
+            entry = self.server.pending_uploads.pop(upload_id, None)
+        if entry is None:
+            self.send_json({"error": "Upload session not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+        upload_tmp_dir, upload_path, filename = entry
+        if not upload_path.is_file() or upload_path.stat().st_size <= 0:
+            shutil.rmtree(upload_tmp_dir, ignore_errors=True)
+            self.send_json({"error": "Uploaded file is empty"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        self._submit_from_query(raw_query, filename, upload_path, upload_tmp_dir)
+
+    def _handle_upload(self, raw_query: str) -> None:
+        qs = urllib.parse.parse_qs(raw_query)
+        content_length_raw = self.headers.get("Content-Length")
+        if not content_length_raw:
+            self.send_json({"error": "Missing Content-Length header"}, status=HTTPStatus.LENGTH_REQUIRED)
+            return
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if content_length <= 0:
+            self.send_json({"error": "Uploaded file is empty"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        self._maybe_send_continue()
+        filename = Path(qs.get("filename", ["recording.mp4"])[0]).name
+        ext = Path(filename).suffix.lower() or ".bin"
+        upload_tmp_dir = Path(tempfile.mkdtemp(prefix="audio_ui_"))
+        upload_path = upload_tmp_dir / f"input{ext}"
+
+        remaining = content_length
+        try:
+            with upload_path.open("wb") as out_f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception as exc:
+            shutil.rmtree(upload_tmp_dir, ignore_errors=True)
+            self.send_json({"error": f"Upload interrupted: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if remaining > 0:
+            shutil.rmtree(upload_tmp_dir, ignore_errors=True)
+            self.send_json({"error": "Upload truncated before completion"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        self._submit_from_query(raw_query, filename, upload_path, upload_tmp_dir)
+
+
+def start_background_server(
+    host: str = "127.0.0.1",
+    port: int = 0,
+    outputs_dir: Path | None = None,
+) -> tuple[TranscriberServer, threading.Thread, str]:
+    """Start the local HTTP backend in a daemon thread and return (server, thread, url)."""
+    load_config(default_dotenv_paths())
+    resolved_outputs = outputs_dir if outputs_dir is not None else resolve_outputs_dir()
+    resolved_outputs.mkdir(parents=True, exist_ok=True)
+    server = TranscriberServer((host, port), JobStore(resolved_outputs))
+    bound_host, bound_port = server.server_address[:2]
+    url = f"http://{bound_host}:{bound_port}"
+    thread = threading.Thread(target=server.serve_forever, name="audio-transcriber-http", daemon=True)
+    thread.start()
+    return server, thread, url
+
 
 def main() -> int:
-    load_config([Path.cwd() / ".env", APP_DIR / ".env"])
+    load_config(default_dotenv_paths())
 
     parser = argparse.ArgumentParser(
         description="Launch the local drag-and-drop Web UI for audio-transcriber."
@@ -272,8 +431,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    outputs_dir = resolve_outputs_dir()
+    outputs_dir.mkdir(parents=True, exist_ok=True)
     url = f"http://{args.host}:{args.port}"
-    server = TranscriberServer((args.host, args.port), JobStore(OUTPUTS_DIR))
+    server = TranscriberServer((args.host, args.port), JobStore(outputs_dir))
     print(f"audio-transcriber Web UI running at {url}")
     print("Press Ctrl+C to stop.")
 

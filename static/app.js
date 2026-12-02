@@ -1,9 +1,11 @@
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi", ".flv", ".ts"]);
+const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 
 let pickedFile = null;
 let currentJobId = null;
 let pollTimer = null;
-let currentXhr = null;
+let uploadAbortCtrl = null;
+let currentUploadId = null;
 let activeTab = "transcript";
 let latestTranscript = "";
 let latestSummary = "";
@@ -202,7 +204,7 @@ function bindEvents() {
     setTimeout(() => { $("copyBtn").textContent = "Copy Active Text"; }, 1500);
   });
 
-  $("startBtn").addEventListener("click", () => {
+  $("startBtn").addEventListener("click", async () => {
     if (!pickedFile) return;
 
     const params = new URLSearchParams({
@@ -233,52 +235,78 @@ function bindEvents() {
     $("jobMeta").textContent = `0% (${fmtBytes(pickedFile.size)})`;
     $("progressBar").style.width = "0%";
 
-    const xhr = new XMLHttpRequest();
-    currentXhr = xhr;
-    xhr.open("POST", `/api/jobs?${params.toString()}`);
+    const ctrl = new AbortController();
+    uploadAbortCtrl = ctrl;
+    currentUploadId = null;
 
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        const pct = Math.round((ev.loaded / ev.total) * 100);
+    try {
+      const initRes = await fetch(
+        `/api/uploads?filename=${encodeURIComponent(pickedFile.name)}`,
+        { method: "POST", signal: ctrl.signal }
+      );
+      const initData = await initRes.json();
+      if (!initRes.ok || !initData.upload_id) {
+        throw new Error(initData.error || `Failed to start upload (${initRes.status})`);
+      }
+      const uploadId = initData.upload_id;
+      currentUploadId = uploadId;
+
+      const total = pickedFile.size;
+      let offset = 0;
+      while (offset < total) {
+        const end = Math.min(offset + UPLOAD_CHUNK_BYTES, total);
+        const chunk = pickedFile.slice(offset, end);
+        const putRes = await fetch(`/api/uploads/${uploadId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: chunk,
+          signal: ctrl.signal,
+        });
+        if (!putRes.ok) {
+          let errMsg = `Chunk upload failed (${putRes.status})`;
+          try {
+            const d = await putRes.json();
+            if (d.error) errMsg = d.error;
+          } catch (_ignore) {}
+          throw new Error(errMsg);
+        }
+        offset = end;
+        const pct = Math.round((offset / total) * 100);
         $("progressBar").style.width = `${pct}%`;
         $("phaseLabel").textContent = `Uploading ${pickedFile.name} (${pct}%)...`;
-        $("jobMeta").textContent = `${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`;
+        $("jobMeta").textContent = `${fmtBytes(offset)} / ${fmtBytes(total)}`;
       }
-    };
 
-    xhr.onload = () => {
-      currentXhr = null;
-      try {
-        const data = JSON.parse(xhr.responseText);
-        if (xhr.status >= 200 && xhr.status < 300 && data.job_id) {
-          currentJobId = data.job_id;
-          $("progressBar").style.width = "0%";
-          startPolling(currentJobId);
-        } else {
-          showError(data.error || `Upload failed (${xhr.status})`);
-          resetButtons();
-        }
-      } catch (_err) {
-        showError(`Unexpected server response (${xhr.status})`);
-        resetButtons();
+      const commitRes = await fetch(`/api/uploads/${uploadId}/commit?${params.toString()}`, {
+        method: "POST",
+        signal: ctrl.signal,
+      });
+      const commitData = await commitRes.json();
+      if (!commitRes.ok || !commitData.job_id) {
+        throw new Error(commitData.error || `Upload commit failed (${commitRes.status})`);
       }
-    };
 
-    xhr.onerror = () => {
-      currentXhr = null;
-      showError("Network error while uploading file.");
+      uploadAbortCtrl = null;
+      currentUploadId = null;
+      currentJobId = commitData.job_id;
+      $("progressBar").style.width = "0%";
+      startPolling(currentJobId);
+    } catch (err) {
+      const aborted = err && err.name === "AbortError";
+      const staleId = currentUploadId;
+      uploadAbortCtrl = null;
+      currentUploadId = null;
+      if (staleId) {
+        fetch(`/api/uploads/${staleId}`, { method: "DELETE" }).catch(() => {});
+      }
+      showError(aborted ? "Upload cancelled." : (err?.message || "Network error while uploading file."));
       resetButtons();
-    };
-
-    xhr.send(pickedFile);
+    }
   });
 
   $("cancelBtn").addEventListener("click", async () => {
-    if (currentXhr) {
-      currentXhr.abort();
-      currentXhr = null;
-      showError("Upload cancelled.");
-      resetButtons();
+    if (uploadAbortCtrl) {
+      uploadAbortCtrl.abort();
       return;
     }
     if (currentJobId) {

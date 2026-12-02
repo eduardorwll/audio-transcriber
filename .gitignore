@@ -38,3 +38,8 @@ outputs/
 .DS_Store
 .vscode/
 .idea/
+
+# AppImage build artifacts
+build/
+dist/
+*.AppImage
